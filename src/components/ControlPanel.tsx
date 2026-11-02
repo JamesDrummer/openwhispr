@@ -1,3 +1,4 @@
+import { createLatestTranscriptionRetry } from "../helpers/latestTranscriptionRetry";
 import React, { Suspense, useState, useEffect, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
@@ -788,6 +789,7 @@ export default function ControlPanel({ initialSettingsSection }: ControlPanelPro
                 : "controlPanel.history.retrySuccess"
             ),
           });
+          return finalTranscription;
         } else {
           toast({
             title: t("controlPanel.history.retryError"),
@@ -804,6 +806,19 @@ export default function ControlPanel({ initialSettingsSection }: ControlPanelPro
     },
     [toast, t, useCleanupModel]
   );
+
+  // Keep one busy gate across settings changes and listener re-registration.
+  const latestRetryBusy = useRef(false);
+  useEffect(() => {
+    const run = createLatestTranscriptionRetry({
+      busy: latestRetryBusy,
+      getLatest: () => window.electronAPI.getTranscriptions(1, { includeDiscarded: true }),
+      retry: (item) => retryTranscription(item.id, { isRecover: item.status === "discarded" }),
+      copy: (text) => window.electronAPI.writeClipboard(text),
+      report: (status) => window.electronAPI.reportLatestTranscriptionRetryStatus(status),
+    });
+    return window.electronAPI.onRetryLatestTranscription(() => void run());
+  }, [retryTranscription]);
 
   const toggleShowDiscarded = useCallback(() => {
     loadTranscriptions(!showDiscarded);
@@ -1181,7 +1196,9 @@ export default function ControlPanel({ initialSettingsSection }: ControlPanelPro
                   deleteTranscription={deleteTranscription}
                   clearAllTranscriptions={clearAllTranscriptions}
                   onShowAudioInFolder={showAudioInFolder}
-                  onRetryTranscription={retryTranscription}
+                  onRetryTranscription={async (id, options) => {
+                    await retryTranscription(id, options);
+                  }}
                   showDiscarded={showDiscarded}
                   onToggleDiscarded={toggleShowDiscarded}
                   onOpenSettings={(section) => {

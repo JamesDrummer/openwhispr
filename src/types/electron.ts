@@ -1337,6 +1337,10 @@ declare global {
         dataRetentionEnabled: boolean;
         localHistoryPolicyResolved: boolean;
       }) => void;
+      onRetryLatestTranscription: (callback: () => void) => () => void;
+      reportLatestTranscriptionRetryStatus: (
+        status: "started" | "copied" | "empty" | "failed"
+      ) => void;
       retryTranscription: (
         id: number,
         settings?: {

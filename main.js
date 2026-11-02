@@ -15,6 +15,7 @@ if (shouldForceXWayland(process.argv)) {
 const {
   app,
   desktopCapturer,
+  Notification,
   globalShortcut,
   BrowserWindow,
   dialog,
@@ -1115,6 +1116,39 @@ async function startApp() {
       }
     }
     await flushPendingNoteDeepLink();
+  }
+
+  // Reuse History's retry pipeline without showing its persistent window.
+  if (APP_CHANNEL === "custom" && process.platform === "darwin") {
+    const notifyRetry = (body) => {
+      if (Notification.isSupported()) {
+        new Notification({ title: APP_DISPLAY_NAME, body }).show();
+      }
+    };
+    const retryMessages = {
+      started: "Re-transcribing the latest recording…",
+      copied: "Re-transcribed and copied. Press Command–V to paste.",
+      empty: "There is no recording to re-transcribe yet.",
+      failed: "Could not re-transcribe. Check History for the recording and audio.",
+    };
+    ipcMain.on("latest-transcription-retry-status", (event, status) => {
+      if (event.sender !== windowManager.controlPanelWindow?.webContents) return;
+      if (Object.hasOwn(retryMessages, status)) notifyRetry(retryMessages[status]);
+    });
+    const isRetryPress = createHotkeyRepeatGate();
+    const result = await hotkeyManager.registerSlot("retryLatest", "Control+Alt+R", () => {
+      if (!isRetryPress() || windowManager._onboardingActive) return;
+      const panel = windowManager.controlPanelWindow;
+      if (!panel || panel.isDestroyed() || panel.webContents.isCrashed()) {
+        notifyRetry("Open OpenWhispr once to restore the re-transcribe shortcut.");
+        return;
+      }
+      panel.webContents.send("retry-latest-transcription");
+    });
+    debugLogger.info("Latest transcription retry hotkey", { ...result }, "hotkey");
+    if (!result.success) {
+      notifyRetry("Control–Option–R is unavailable. Another app may be using it.");
+    }
   }
 
   // Set up voice agent hotkey (dictation routed straight to the dictation
