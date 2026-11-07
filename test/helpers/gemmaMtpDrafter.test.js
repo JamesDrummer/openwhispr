@@ -220,6 +220,7 @@ test("llama-server idle timer stops the server at the configured deadline", asyn
   const { LOCAL_LLM_IDLE_TIMEOUT_MS } = require("../../src/helpers/llamaIdlePolicy.js");
   const LlamaServerManager = require("../../src/helpers/llamaServer.js");
   const manager = new LlamaServerManager();
+  manager._requestJson = async () => null;
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;
   let scheduled;
@@ -245,8 +246,7 @@ test("llama-server idle timer stops the server at the configured deadline", asyn
     manager.resetIdleTimer();
     assert.equal(delay, LOCAL_LLM_IDLE_TIMEOUT_MS);
     assert.equal(unrefCalled, true);
-    scheduled();
-    await Promise.resolve();
+    await scheduled();
     assert.equal(stopCalls, 1);
   } finally {
     global.setTimeout = originalSetTimeout;

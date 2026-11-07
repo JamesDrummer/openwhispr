@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const LlamaServerManager = require("../../src/helpers/llamaServer.js");
+const { LOCAL_LLM_IDLE_TIMEOUT_MS } = require("../../src/helpers/llamaIdlePolicy");
 
 const MINUTE = 60 * 1000;
 
@@ -34,15 +35,15 @@ function makeManager() {
 // Streaming chat (the Voice Assistant panel, typed chat) asks for the running
 // server before every turn and then talks to its port directly, so that ask is
 // the only activity the server sees. Before this, an active conversation was
-// stopped five minutes after the server first started.
+// stopped at the idle deadline after the server first started.
 test("asking for the already running server postpones the idle stop", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { manager, stops } = makeManager();
 
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(4 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS - MINUTE);
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(4 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS - MINUTE);
   await settle();
 
   assert.equal(stops.length, 0, "an active server must not idle out");
@@ -59,12 +60,12 @@ test("a server still generating an answer is not stopped mid-stream", async (t) 
 
   await manager.start("/models/main.gguf");
   manager.processing = true;
-  t.mock.timers.tick(5 * MINUTE + 1);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + 1);
   await settle();
   assert.equal(stops.length, 0, "a busy slot must postpone the stop");
 
   manager.processing = false;
-  t.mock.timers.tick(5 * MINUTE + 1);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + 1);
   await settle();
   assert.equal(stops.length, 1, "it stops once the answer is done");
 });
@@ -75,7 +76,7 @@ test("a server that cannot answer /slots is stopped as before", async (t) => {
   manager._requestJson = async () => null;
 
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(5 * MINUTE + 1);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + 1);
   await settle();
 
   assert.equal(stops.length, 1);
@@ -91,7 +92,7 @@ test("a request that arrives while /slots is checked keeps the server", async (t
     });
 
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(5 * MINUTE + 1);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + 1);
   await manager.start("/models/main.gguf");
   answerSlots([{ is_processing: false }]);
   await settle();
@@ -100,12 +101,12 @@ test("a request that arrives while /slots is checked keeps the server", async (t
 });
 
 // Opt-in residency must survive idle without sending artificial inference.
-test("an opted-in resident server stays loaded after five idle minutes", async (t) => {
+test("an opted-in resident server stays loaded past the idle deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { manager, stops } = makeManager();
   manager.setKeepResident(true);
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(30 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + MINUTE);
   await settle();
   assert.equal(stops.length, 0);
   assert.equal(manager.idleTimer, null);
@@ -115,7 +116,7 @@ test("enabling residency cancels an already pending idle unload", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { manager, stops } = makeManager();
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(4 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS - MINUTE);
   manager.setKeepResident(true);
   t.mock.timers.tick(2 * MINUTE);
   await settle();
@@ -134,15 +135,15 @@ test("a resident server still stops and restarts when its context must grow", as
   assert.equal(manager.idleTimer, null);
 });
 
-test("turning residency off idles the running server out five minutes later", async (t) => {
+test("turning residency off idles the running server out after the configured timeout", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { manager, stops } = makeManager();
   manager.setKeepResident(true);
 
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(30 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + MINUTE);
   manager.setKeepResident(false);
-  t.mock.timers.tick(5 * MINUTE - 1);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS - 1);
   await settle();
   assert.equal(stops.length, 0, "the countdown starts when residency goes off");
 
@@ -166,13 +167,13 @@ test("turning residency off during a start leaves the countdown to the finished 
 
   const starting = manager.start("/models/main.gguf");
   manager.setKeepResident(false);
-  t.mock.timers.tick(30 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + MINUTE);
   await settle();
   assert.equal(stops.length, 0, "a server still starting is never idled out");
 
   finishStart();
   await starting;
-  t.mock.timers.tick(5 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS);
   await settle();
   assert.equal(stops.length, 1);
 });
@@ -200,13 +201,13 @@ test("turning residency off while a restart stops the old server leaves the coun
   manager.setKeepResident(false);
   finishStop();
   await settle();
-  t.mock.timers.tick(30 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS + MINUTE);
   await settle();
   assert.equal(stops.length, 1, "only the restart stopped the old server");
 
   finishStart();
   await restarting;
-  t.mock.timers.tick(5 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS);
   await settle();
   assert.equal(stops.length, 2);
 });
@@ -217,7 +218,7 @@ test("resyncing an unchanged residency setting leaves the idle countdown alone",
   const { manager, stops } = makeManager();
 
   await manager.start("/models/main.gguf");
-  t.mock.timers.tick(4 * MINUTE);
+  t.mock.timers.tick(LOCAL_LLM_IDLE_TIMEOUT_MS - MINUTE);
   manager.setKeepResident(false);
   t.mock.timers.tick(1 * MINUTE + 1);
   await settle();

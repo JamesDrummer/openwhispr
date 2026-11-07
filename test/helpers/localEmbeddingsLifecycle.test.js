@@ -32,6 +32,7 @@ function loadEmbeddings(client) {
     require(name) {
       if (name === "fs") return { existsSync: () => true };
       if (name === "./debugLogger") return { debug() {} };
+      if (name === "./modelDirUtils") return { getCacheRoot: () => "/models" };
       if (name === "./onnxWorkerClient") return client;
       return require(name);
     },
