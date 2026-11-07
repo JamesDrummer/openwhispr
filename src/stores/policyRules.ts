@@ -105,6 +105,15 @@ export function isLocalHistoryPolicyResolved(state: PolicyDecisionSnapshot): boo
   return state.status === "managed" || state.status === "unmanaged";
 }
 
+/**
+ * Whether this window has applied whatever policy it will get. `idle` and
+ * `loading` may still be a signed-in window before its fetch lands, while
+ * `error` applies no policy and is as final as `managed` or `unmanaged`.
+ */
+export function isPolicySettled(state: PolicyDecisionSnapshot): boolean {
+  return state.status !== "idle" && state.status !== "loading";
+}
+
 /** The org-forced local history value, or null when the user may choose. */
 export function lockedLocalHistoryValue(state: PolicyDecisionSnapshot): boolean | null {
   const mode = managedPolicy(state)?.dataRetention.localHistoryMode;
@@ -194,12 +203,39 @@ export function isWebSearchAllowed(state: PolicyDecisionSnapshot): boolean {
   return managedPolicyDecision(state, (policy) => policy.features.webSearchEnabled);
 }
 
+/** Whether a resolved org policy turned web search off (not one still loading). */
+export function isWebSearchBlockedByOrg(state: PolicyDecisionSnapshot): boolean {
+  return state.status === "managed" && isPolicyActionAllowed(state) && !isWebSearchAllowed(state);
+}
+
 /**
  * Whether the voice agent may attach screen context. Servers that predate the
  * field send none; absent means allowed.
  */
 export function isScreenContextAllowed(state: PolicyDecisionSnapshot): boolean {
   return managedPolicyDecision(state, (policy) => policy.features.screenContextEnabled !== false);
+}
+
+/**
+ * Whether agent connectors may run. They are agent tools, so turning the
+ * agent off turns them off too. Servers that predate the field send none;
+ * absent means allowed.
+ */
+export function isConnectorsAllowed(state: PolicyDecisionSnapshot): boolean {
+  return managedPolicyDecision(
+    state,
+    (policy) => policy.features.agentEnabled && policy.features.connectorsEnabled !== false
+  );
+}
+
+/**
+ * Whether a resolved org policy turned connectors off. Unlike
+ * isConnectorsAllowed, a policy that is still loading or failed to load is not
+ * reported as an org decision, and neither is one that only requires a newer
+ * app version (the update banner says that).
+ */
+export function isConnectorsBlockedByOrg(state: PolicyDecisionSnapshot): boolean {
+  return state.status === "managed" && isPolicyActionAllowed(state) && !isConnectorsAllowed(state);
 }
 
 const warnedUnknownRequiredModelIds = new Set<string>();
@@ -383,7 +419,35 @@ export function isTranscriptionContextAllowed(
   settings: SettingsState,
   context: TranscriptionPolicyContext
 ): boolean {
-  return isTranscriptionSelectionAllowed(state, getTranscriptionSelection(settings, context));
+  return (
+    isAudioFeatureAllowed(state, context) &&
+    isTranscriptionSelectionAllowed(state, getTranscriptionSelection(settings, context))
+  );
+}
+
+export function isAudioFeatureAllowed(
+  state: PolicyDecisionSnapshot,
+  context: TranscriptionPolicyContext
+): boolean {
+  return managedPolicyDecision(state, (policy) =>
+    context === "meeting"
+      ? policy.features.meetingRecordingEnabled !== false
+      : context === "upload"
+        ? policy.features.audioUploadEnabled !== false
+        : true
+  );
+}
+
+export type MeetingRecordingRefusal = "unresolved" | "disabled" | "restricted";
+
+/**
+ * Why policy refuses a meeting recording: no policy resolved yet, the org's
+ * meeting recording switch, or another restriction (e.g. a minimum app version).
+ */
+export function meetingRecordingRefusal(state: PolicyDecisionSnapshot): MeetingRecordingRefusal {
+  const policy = managedPolicy(state);
+  if (!policy) return "unresolved";
+  return policy.features.meetingRecordingEnabled === false ? "disabled" : "restricted";
 }
 
 /** Whether a note share visibility is allowed under the org's external-sharing mode. */
@@ -447,6 +511,8 @@ export function isShareActionAllowed(
   }
   if (action === "create-link") return isShareVisibilityAllowed(state, "link");
   if (action === "set-domain") return isShareVisibilityAllowed(state, "domain");
+  // A private note suspends its invitations and has no link for the email to carry.
+  if (action === "resend-invitation" && currentVisibility === "private") return false;
   return isShareVisibilityAllowed(state, "invited");
 }
 

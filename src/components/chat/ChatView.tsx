@@ -1,39 +1,56 @@
-import { useState, useCallback, useEffect, lazy, Suspense } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { useChatPersistence } from "./useChatPersistence";
 import { useChatStreaming } from "./useChatStreaming";
 import { useChatMessageSender } from "./useChatMessageSender";
 import { ChatMessages } from "./ChatMessages";
 import { ChatInput } from "./ChatInput";
-import { ChatEmptyIllustration } from "./ChatEmptyIllustration";
 import ConversationList from "./ConversationList";
-import EmptyChatState from "./EmptyChatState";
 import { ConfirmDialog } from "../ui/dialog";
+import { PAGE_CONTENT_WIDTH_CLASS } from "../ui/pageWidth";
+import { NewChatEmptyState } from "./NewChatEmptyState";
+import { CreatorOpening } from "./CreatorOpening";
+import { SkillChip } from "./SkillChip";
+import { SkillChatActionsContext } from "./skillChatActions";
 import { useDialogs } from "../../hooks/useDialogs";
 import { getCachedPlatform } from "../../utils/platform";
+import { observeChatComposerInset } from "./composerLayout";
+import {
+  NO_CHAT_SKILLS,
+  forgetChatSkills,
+  readChatSkills,
+  writeChatSkills,
+  type AttachedSkill,
+  type ChatSkills,
+} from "./chatSkillMemory";
+import type { SkillChatRequest } from "../../types/skills";
 
 const CommandSearch = lazy(() => import("../CommandSearch"));
 
 const platform = getCachedPlatform();
 
-function NewChatEmptyState() {
-  const { t } = useTranslation();
-  return (
-    <div className="flex flex-col items-center justify-center h-full -mt-6 select-none">
-      <ChatEmptyIllustration />
-      <p className="text-xs text-foreground/50 dark:text-foreground/45 text-center max-w-48 mt-4">
-        {t("chat.newChatEmpty")}
-      </p>
-    </div>
-  );
+interface ChatViewProps {
+  /** A new id opens a new chat with that skill attached. */
+  skillRequest?: SkillChatRequest | null;
+  onSkillRequestHandled?: () => void;
+  /** Open skill on a saved skill card. */
+  onOpenSkill?: (name: string) => void;
 }
 
-export default function ChatView() {
+export default function ChatView({
+  skillRequest = null,
+  onSkillRequestHandled,
+  onOpenSkill,
+}: ChatViewProps) {
   const { t } = useTranslation();
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
   const [isNewChat, setIsNewChat] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
   const [showSearch, setShowSearch] = useState(false);
+  const [submissionInFlight, setSubmissionInFlight] = useState(false);
+  // A conversation's skills come back with it when the user returns to it.
+  const [chatSkills, setChatSkills] = useState<ChatSkills>(NO_CHAT_SKILLS);
+  const { attached: attachedSkill, pickOff: skillPickOff, removed: removedSkills } = chatSkills;
   const { confirmDialog, showConfirmDialog, hideConfirmDialog } = useDialogs();
 
   const persistence = useChatPersistence({
@@ -47,26 +64,57 @@ export default function ChatView() {
   const streaming = useChatStreaming({
     messages: persistence.messages,
     setMessages: persistence.setMessages,
+    allowConnectors: true,
+    skillsEnabled: true,
     onStreamComplete: (_id, content, toolCalls) => {
       persistence.saveAssistantMessage(content, toolCalls);
     },
   });
+  // useChatStreaming returns a fresh object every render; cancelStream is
+  // stable, so the callbacks below depend on it rather than on `streaming`.
+  const { cancelStream } = streaming;
 
   const handleSelectConversation = useCallback(
     async (id: number) => {
       if (id === activeConversationId) return;
+      cancelStream();
       setActiveConversationId(id);
       setIsNewChat(false);
-      await persistence.loadConversation(id);
+      setChatSkills(readChatSkills(id));
+      if ((await persistence.loadConversation(id)) === null) {
+        setActiveConversationId(null);
+        setIsNewChat(true);
+        setChatSkills(NO_CHAT_SKILLS);
+      }
     },
-    [activeConversationId, persistence]
+    [activeConversationId, cancelStream, persistence]
   );
 
   const handleNewChat = useCallback(() => {
+    cancelStream();
     setActiveConversationId(null);
     setIsNewChat(true);
+    setChatSkills(NO_CHAT_SKILLS);
     persistence.handleNewChat();
-  }, [persistence]);
+  }, [cancelStream, persistence]);
+
+  const composerElementRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useCallback((composer: HTMLDivElement | null) => {
+    composerElementRef.current = composer;
+    const container = composer?.parentElement;
+    if (!composer || !container) return;
+    return observeChatComposerInset(composer, container);
+  }, []);
+
+  const focusComposer = useCallback(() => {
+    composerElementRef.current?.querySelector("textarea")?.focus();
+  }, []);
+
+  // Starting a new chat from the list or the shortcut means the user is about to type.
+  const startNewChat = useCallback(() => {
+    handleNewChat();
+    focusComposer();
+  }, [handleNewChat, focusComposer]);
 
   const createConversation = useCallback(
     async (text: string) => {
@@ -75,14 +123,93 @@ export default function ChatView() {
     },
     [persistence]
   );
-  const markChatStarted = useCallback(() => setIsNewChat(false), []);
   const handleTextSubmit = useChatMessageSender({
     conversationId: activeConversationId,
     persistence,
     streaming,
     createConversation,
-    onBeforeSend: markChatStarted,
+    onSendingChange: setSubmissionInFlight,
   });
+
+  // Every send carries the chat's skill, and lets the app pick one until the user said no.
+  const sendWithSkill = useCallback(
+    (text: string, skill: AttachedSkill | null) =>
+      handleTextSubmit(text, {
+        attachedSkill: skill?.ref,
+        allowSkillPick: !skillPickOff,
+        removedSkills,
+        onSkillPicked: ({ name, displayName }) =>
+          setChatSkills((skills) => ({
+            ...skills,
+            attached: { ref: { name }, displayName, picked: true },
+          })),
+      }),
+    [handleTextSubmit, skillPickOff, removedSkills]
+  );
+
+  const removeSkill = useCallback(() => {
+    setChatSkills(({ attached, pickOff, removed }) => ({
+      attached: null,
+      pickOff: pickOff || Boolean(attached?.picked),
+      removed: attached && !attached.ref.builtin ? [...removed, attached.ref.name] : removed,
+    }));
+    // The × is gone with the chip, so the cursor goes back to the composer.
+    focusComposer();
+  }, [focusComposer]);
+
+  useEffect(() => {
+    if (activeConversationId !== null) writeChatSkills(activeConversationId, chatSkills);
+  }, [activeConversationId, chatSkills]);
+
+  // Try now, Create with assistant and Draft with assistant each open a new chat. The request
+  // stays set until the parent clears it, so each id is handled once.
+  const handledRequestId = useRef<number | null>(null);
+  useEffect(() => {
+    if (!skillRequest || handledRequestId.current === skillRequest.id) return;
+    const request = skillRequest;
+    // Handled once this commit is done: React's development build mounts twice, and the first
+    // mount's chat session ends with it, which would drop a draft sent from it.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      handledRequestId.current = request.id;
+      startNewChat();
+      const skill: AttachedSkill =
+        request.kind === "try"
+          ? { ref: { name: request.name }, displayName: request.displayName }
+          : {
+              ref: { name: "skill-creator", builtin: true },
+              displayName: t("skills.chat.creatorName"),
+            };
+      setChatSkills((skills) => ({ ...skills, attached: skill }));
+      if (request.kind === "create" && request.draft) {
+        const { title, description, instructions, fileNames } = request.draft;
+        const draftText = [
+          t("skills.chat.draftPrompt", {
+            name: title || t("skills.chat.noneYet"),
+            description: description || t("skills.chat.noneYet"),
+          }),
+          ...(instructions ? [t("skills.chat.draftInstructions", { instructions })] : []),
+          ...(fileNames.length > 0
+            ? [t("skills.chat.draftFiles", { files: fileNames.join(", ") })]
+            : []),
+        ].join("\n");
+        void sendWithSkill(draftText, skill);
+      }
+      onSkillRequestHandled?.();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [skillRequest, startNewChat, sendWithSkill, onSkillRequestHandled, t]);
+
+  // Open skill leaves the chat, which ends a running turn; a turn that so far holds only the
+  // card's tool call isn't saved then, so the link waits for the turn to finish.
+  const turnRunning = submissionInFlight || streaming.agentState !== "idle";
+  const skillChatActions = useMemo(
+    () => ({ openSkill: turnRunning ? undefined : onOpenSkill }),
+    [turnRunning, onOpenSkill]
+  );
 
   const handleArchive = useCallback(
     async (id: number) => {
@@ -102,6 +229,7 @@ export default function ChatView() {
         description: t("chat.deleteConfirm"),
         onConfirm: async () => {
           await window.electronAPI?.deleteAgentConversation?.(id);
+          forgetChatSkills(id);
           if (activeConversationId === id) {
             handleNewChat();
           }
@@ -118,15 +246,12 @@ export default function ChatView() {
       const mod = platform === "darwin" ? e.metaKey : e.ctrlKey;
       if (mod && e.key === "n") {
         e.preventDefault();
-        handleNewChat();
+        startNewChat();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleNewChat]);
-
-  const hasActiveChat =
-    activeConversationId !== null || persistence.messages.length > 0 || isNewChat;
+  }, [startNewChat]);
 
   return (
     <>
@@ -148,36 +273,78 @@ export default function ChatView() {
           />
         </Suspense>
       )}
-      <div className="flex h-full">
-        <div className="w-56 min-w-50 shrink-0 border-e border-border dark:border-white/10">
-          <ConversationList
-            activeConversationId={activeConversationId}
-            onSelectConversation={handleSelectConversation}
-            onNewChat={handleNewChat}
-            onOpenSearch={() => setShowSearch(true)}
-            onArchive={handleArchive}
-            onDelete={handleDelete}
-            refreshKey={refreshKey}
-          />
-        </div>
-        <div className="flex-1 min-w-80 flex flex-col">
-          {hasActiveChat ? (
-            <>
-              <ChatMessages messages={persistence.messages} emptyState={<NewChatEmptyState />} />
+      <SkillChatActionsContext.Provider value={skillChatActions}>
+        <div className="flex h-full min-h-0">
+          <div className="w-56 min-w-50 shrink-0 border-e border-border dark:border-white/10">
+            <ConversationList
+              activeConversationId={activeConversationId}
+              onSelectConversation={handleSelectConversation}
+              onNewChat={startNewChat}
+              onOpenSearch={() => setShowSearch(true)}
+              onArchive={handleArchive}
+              onDelete={handleDelete}
+              refreshKey={refreshKey}
+            />
+          </div>
+          <div className="relative flex-1 min-w-80 min-h-0 flex flex-col">
+            <ChatMessages
+              messages={persistence.messages}
+              leading={attachedSkill?.ref.builtin ? <CreatorOpening /> : undefined}
+              emptyState={
+                <NewChatEmptyState
+                  onPrompt={(prompt) => {
+                    // The starter card unmounts once the message lands; move focus to the
+                    // composer first so it isn't dropped.
+                    focusComposer();
+                    void sendWithSkill(prompt, attachedSkill);
+                  }}
+                  showSuggestions={isNewChat}
+                  disabled={submissionInFlight || streaming.agentState !== "idle"}
+                />
+              }
+              contentClassName={`${PAGE_CONTENT_WIDTH_CLASS} pb-[var(--chat-composer-inset,5rem)]`}
+            />
+            <div
+              ref={composerRef}
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-3 pb-5 pt-1"
+            >
               <ChatInput
-                agentState={streaming.agentState}
+                className="pointer-events-auto mx-auto w-full max-w-2xl"
+                // New chat and switching cancel the stream at once, but the
+                // cancelled send can hold the submission lock until an
+                // in-flight tool returns; a message sent before then would
+                // be dropped, so the input stays busy until it lets go.
+                agentState={
+                  submissionInFlight && streaming.agentState === "idle"
+                    ? "thinking"
+                    : streaming.agentState
+                }
                 partialTranscript=""
-                onTextSubmit={handleTextSubmit}
+                onTextSubmit={(text) => void sendWithSkill(text, attachedSkill)}
                 onCancel={streaming.cancelStream}
-                autoFocus={isNewChat}
                 voiceDraft
+                focusOnIdle={false}
+                placeholder={
+                  attachedSkill && !attachedSkill.ref.builtin
+                    ? t("skills.chat.placeholderWith", { name: attachedSkill.displayName })
+                    : t("chat.inputPlaceholder")
+                }
+                variant="assistant"
+                expandOnFocus
+                leadingRow={
+                  attachedSkill && (
+                    <SkillChip
+                      key={attachedSkill.ref.name}
+                      name={attachedSkill.displayName}
+                      onRemove={removeSkill}
+                    />
+                  )
+                }
               />
-            </>
-          ) : (
-            <EmptyChatState />
-          )}
+            </div>
+          </div>
         </div>
-      </div>
+      </SkillChatActionsContext.Provider>
     </>
   );
 }

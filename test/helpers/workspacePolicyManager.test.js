@@ -282,6 +282,36 @@ test("reuses a successful managed policy for five minutes, then accepts an updat
   assert.equal(context.broadcasts.length, 2);
 });
 
+test("a refresh after a server refusal skips the freshness window, not the throttle", async (t) => {
+  let currentTime = 0;
+  let requestCount = 0;
+  const updated = validPolicy("2026-08-05T00:05:00.000Z");
+  updated.data.policy.features.meetingRecordingEnabled = false;
+  const responses = [response(200, validPolicy()), response(200, updated)];
+  const context = setup(
+    async (_url, init) => {
+      // Chromium's HTTP cache would otherwise answer within max-age=300.
+      assert.equal(init.cache, "no-store");
+      requestCount += 1;
+      return responses.shift();
+    },
+    { now: () => currentTime, successfulRefreshMs: 300_000, minimumAttemptIntervalMs: 5_000 }
+  );
+  t.after(context.cleanup);
+  const request = { accountId: "account-a", expectedAuthGeneration: 1 };
+
+  await context.manager.getPolicy(request);
+  currentTime = 1_000;
+  const throttled = await context.manager.getPolicy({ ...request, refresh: true });
+  currentTime = 5_000;
+  const refreshed = await context.manager.getPolicy({ ...request, refresh: true });
+
+  assert.equal(throttled.policy.features.meetingRecordingEnabled, undefined);
+  assert.equal(refreshed.policy.features.meetingRecordingEnabled, false);
+  assert.equal(requestCount, 2);
+  assert.equal(context.broadcasts.at(-1).policy.features.meetingRecordingEnabled, false);
+});
+
 test("refreshes a managed identity to authoritative unmanaged after five minutes", async (t) => {
   let currentTime = 0;
   let requestCount = 0;
@@ -788,6 +818,65 @@ test("a stale-but-successful refresh still counts toward the refresh TTL", async
   const held = await context.manager.getPolicy(request);
   assert.equal(held.status, "current");
   assert.equal(fetches, 2, "a lagging server must not defeat the refresh TTL");
+});
+
+test("peekPolicy returns the verdict held in memory without a refresh", async (t) => {
+  let fetches = 0;
+  const context = setup(async () => {
+    fetches += 1;
+    return response(200, validPolicy());
+  });
+  t.after(context.cleanup);
+
+  assert.equal(context.manager.peekPolicy({ expectedAuthGeneration: 1 }), null);
+  await context.manager.getPolicy({ expectedAuthGeneration: 1 });
+  const held = context.manager.peekPolicy({ expectedAuthGeneration: 1 });
+
+  assert.equal(fetches, 1);
+  assert.equal(held.success, true);
+  assert.equal(held.status, "cached");
+  assert.equal(held.managed, true);
+
+  context.tokenState.generation = 2;
+  assert.equal(context.manager.peekPolicy({ expectedAuthGeneration: 1 }), null);
+});
+
+test("peekPolicy never offers one account's verdict to another", async (t) => {
+  const context = setup(async (_url, init) =>
+    init.headers.Authorization === "Bearer token-a"
+      ? response(200, { data: { managed: false, policy: null, policyUpdatedAt: null } })
+      : response(200, validPolicy())
+  );
+  t.after(context.cleanup);
+
+  await context.manager.getPolicy({ expectedAuthGeneration: 1 });
+  assert.equal(context.manager.peekPolicy({ expectedAuthGeneration: 1 }).managed, false);
+
+  context.tokenState.token = "token-b";
+  context.tokenState.generation = 2;
+  assert.equal(context.manager.peekPolicy({ expectedAuthGeneration: 2 }), null);
+
+  await context.manager.getPolicy({ expectedAuthGeneration: 2 });
+  assert.equal(context.manager.peekPolicy({ expectedAuthGeneration: 2 }).managed, true);
+});
+
+test("peekPolicy never offers an unmanaged verdict once the org policy is unresolvable", async (t) => {
+  const responses = [
+    response(200, { data: { managed: false, policy: null, policyUpdatedAt: null } }),
+    response(503, {
+      error: "Organization policy could not be resolved.",
+      code: "POLICY_UNRESOLVABLE",
+    }),
+  ];
+  const context = setup(async () => responses.shift());
+  t.after(context.cleanup);
+  const request = { accountId: "account-a", expectedAuthGeneration: 1 };
+
+  await context.manager.getPolicy(request);
+  assert.equal(context.manager.peekPolicy(request)?.managed, false);
+  await context.manager.getPolicy(request);
+
+  assert.equal(context.manager.peekPolicy(request), null);
 });
 
 test("a policy request without a validated auth generation fails closed", async (t) => {

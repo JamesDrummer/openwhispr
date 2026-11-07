@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "upstreamRepository": "OpenWhispr/openwhispr",
-  "currentBaseSha": "1c123e8739f87c0a72d0b252bc9cff14e684b7f4",
+  "currentBaseSha": "b9e9ebefac4b961456c269164a93ddfdd53438b9",
   "lastObservedStableRelease": {
-    "tag": "v1.10.2",
-    "commitSha": "1c123e8739f87c0a72d0b252bc9cff14e684b7f4"
+    "tag": "v1.11.0",
+    "commitSha": "b9e9ebefac4b961456c269164a93ddfdd53438b9"
   },
   "watchedPaths": [
     ".github/workflows/",

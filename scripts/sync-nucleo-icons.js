@@ -87,7 +87,27 @@ import { createIcon } from "./createIcon";
 import * as Nucleo from "./nucleo";
 
 export type { IconComponent, IconProps } from "./createIcon";
-export { Circle, Square } from "./primitives";
+export {
+  Bold,
+  ChevronsUpDown,
+  Circle,
+  CopyRounded,
+  EyeOff,
+  FolderRounded,
+  Heading,
+  Italic,
+  List,
+  ListChecks,
+  ListEnd,
+  ListOrdered,
+  Quote,
+  SkillStack,
+  Square,
+  SquareSlash,
+  SquareSparkle,
+  Strikethrough,
+  Table,
+} from "./primitives";
 
 ${exportLines.join("\n")}
 `;

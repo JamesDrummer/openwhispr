@@ -20,7 +20,7 @@ import {
 } from "../../stores/settingsStore";
 import { usePolicySnapshot } from "../../hooks/usePolicy";
 import { getLanguageLabel } from "../../utils/languageSupport";
-import { getDictionaryHintWords } from "../../utils/snippets";
+import { getLlmDictionaryWords } from "../../utils/snippets";
 import { resolveDictationAgentInference } from "../../helpers/dictationAgentInference";
 import { resolveDictationTranslationInference } from "../../helpers/dictationTranslationInference";
 
@@ -165,7 +165,9 @@ export default function PromptStudio({ className = "", kind = "cleanup" }: Promp
               systemPrompt: resolvePrompt("translate", {
                 agentName,
                 targetLanguageLabel: getLanguageLabel(translationTargetLanguage),
-                customDictionary: getDictionaryHintWords(effectiveSettings),
+                customDictionary: getLlmDictionaryWords(effectiveSettings, {
+                  includeTriggers: true,
+                }),
                 uiLanguage,
               }),
             }
@@ -205,7 +207,7 @@ export default function PromptStudio({ className = "", kind = "cleanup" }: Promp
             systemPrompt: resolvePrompt("dictationAgent", {
               agentName,
               language: settings.preferredLanguage,
-              customDictionary: getDictionaryHintWords(settings),
+              customDictionary: getLlmDictionaryWords(settings, { includeTriggers: true }),
               uiLanguage,
             }),
           });
@@ -272,6 +274,7 @@ export default function PromptStudio({ className = "", kind = "cleanup" }: Promp
         const result = await ReasoningService.processText(testText, modelToUse, agentName, {
           inferenceScope: "dictationCleanup",
           disableThinking: effectiveSettings.cleanupDisableThinking,
+          reasoningEffort: effectiveSettings.cleanupReasoningEffort,
         });
         setTestResult(result);
       } finally {
@@ -593,8 +596,8 @@ export default function PromptStudio({ className = "", kind = "cleanup" }: Promp
                       <Button
                         onClick={() => copyText(testResult)}
                         variant="ghost"
-                        size="sm"
-                        className="h-6 px-1.5"
+                        size="icon"
+                        className="h-6 w-7"
                       >
                         <Copy className="w-3 h-3 text-muted-foreground" />
                       </Button>
