@@ -75,7 +75,7 @@ test("local Whisper recovers dictionary prompt echoes and fragments", async (t) 
     const manager = createManager({
       getEffectiveSttLanguage: () => "en-US",
       getCustomDictionaryPrompt: () => dictionaryPrompt,
-      getWhisperPrompt: () => dictionaryPrompt,
+      getWhisperPrompt: (_settings, prompt = dictionaryPrompt) => prompt,
       processTranscription: async (text) => {
         processedTexts.push(text);
         return `processed: ${text}`;
@@ -83,6 +83,34 @@ test("local Whisper recovers dictionary prompt echoes and fragments", async (t) 
     });
     return { manager, processedTexts };
   };
+
+  await t.test(
+    "local dictation keeps legitimate speech and closes the vocabulary list",
+    async () => {
+      const { manager } = createRecoveryManager("OpenWhispr, Zylo");
+      const calls = queueTranscriptions(window, [{ success: true, text: "And more." }]);
+
+      const result = await manager.processWithLocalWhisper(AUDIO_BLOB, "medium");
+
+      assert.equal(result.rawText, "And more.");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.initialPrompt, "Vocabulary includes OpenWhispr, Zylo.");
+    }
+  );
+
+  await t.test("a complete echo of the sentence still uses prompt-free recovery", async () => {
+    const { manager } = createRecoveryManager("OpenWhispr, Zylo");
+    const calls = queueTranscriptions(window, [
+      { success: true, text: "Vocabulary includes OpenWhispr, Zylo." },
+      { success: true, text: "The lesson starts soon." },
+    ]);
+
+    const result = await manager.processWithLocalWhisper(AUDIO_BLOB, "medium");
+
+    assert.equal(result.rawText, "The lesson starts soon.");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].options.initialPrompt, undefined);
+  });
 
   await t.test("a short prompt fragment uses the fuller prompt-free retry", async () => {
     globalThis.__dictionaryPromptRecoveryLogs.length = 0;
@@ -102,7 +130,7 @@ test("local Whisper recovers dictionary prompt echoes and fragments", async (t) 
     assert.deepEqual(calls[0].options, {
       model: "base",
       language: "en",
-      initialPrompt: DICTIONARY_PROMPT,
+      initialPrompt: `Vocabulary includes ${DICTIONARY_PROMPT}.`,
     });
     assert.deepEqual(calls[1].options, { model: "base", language: "en", skipVad: true });
 

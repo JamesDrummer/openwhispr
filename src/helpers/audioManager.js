@@ -2676,28 +2676,41 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       // fallback and is what history and any cloud retry receive.
       const source = metadata.rawWav ?? audioBlob;
       const arrayBuffer = await source.arrayBuffer();
-      const language = getBaseLanguageCode(this.getEffectiveSttLanguage(getSettings()));
+      const settings = getSettings();
+      const language = getBaseLanguageCode(this.getEffectiveSttLanguage(settings));
       const options = { model };
       if (language) {
         options.language = language;
       }
 
-      // Pass the full dictionary to whisper.cpp. The recovery path below
-      // classifies prompt echoes against this exact value and retries without
-      // the prompt when the decoder returns an echo or fragment.
-      const customDictionaryPrompt = this.getCustomDictionaryPrompt();
-      const dictionaryPrompt = this.getWhisperPrompt();
+      const customDictionaryPrompt = this.getCustomDictionaryPrompt(settings);
+      const dictionaryPrompt = this.getWhisperPrompt(settings, customDictionaryPrompt);
+      let initialPrompt = dictionaryPrompt;
+      // Whisper can continue a bare vocabulary list instead of decoding the
+      // speech. A complete sentence keeps every hint and closes the list.
+      if (
+        customDictionaryPrompt &&
+        (!language || language === "en") &&
+        !this.voiceAgentRequested &&
+        !this.translationRequested
+      ) {
+        const terminator = /[.!?]$/u.test(customDictionaryPrompt) ? "" : ".";
+        initialPrompt = this.getWhisperPrompt(
+          settings,
+          `Vocabulary includes ${customDictionaryPrompt}${terminator}`
+        );
+      }
       // Shared words dilute the echo filter's word share, so an echo of the
       // user's own words is checked on its own too (see isDictionaryEcho).
       const personalDictionaryPrompt = this.getPersonalDictionaryPrompt();
-      const echoPrompts = [dictionaryPrompt, customDictionaryPrompt];
+      const echoPrompts = [initialPrompt, dictionaryPrompt, customDictionaryPrompt];
       if (personalDictionaryPrompt && personalDictionaryPrompt !== customDictionaryPrompt) {
         echoPrompts.push(personalDictionaryPrompt);
       }
       const matchesAnyEchoPrompt = (text) =>
         echoPrompts.some((prompt) => matchesDictionaryPrompt(text, prompt));
-      if (dictionaryPrompt) {
-        options.initialPrompt = dictionaryPrompt;
+      if (initialPrompt) {
+        options.initialPrompt = initialPrompt;
       }
 
       logger.debug(

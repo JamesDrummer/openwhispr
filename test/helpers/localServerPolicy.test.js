@@ -127,14 +127,8 @@ test("dictation pre-warm uses local mode rather than the catalog provider id", a
 test("dictation pre-warm skips disabled, non-local, and missing cleanup models", async () => {
   const { resolveDictationPrewarmModel } = await load();
 
-  assert.equal(
-    resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, useCleanupModel: false }),
-    ""
-  );
-  assert.equal(
-    resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupMode: "providers" }),
-    ""
-  );
+  assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, useCleanupModel: false }), "");
+  assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupMode: "providers" }), "");
   assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupModel: "  " }), "");
 });
 
@@ -153,14 +147,10 @@ test("dictation pre-warm returns immediately while model startup is pending", as
   });
   const calls = [];
 
-  const model = beginDictationPrewarm(
-    LOCAL_CLEANUP,
-    {},
-    (modelId) => {
-      calls.push(modelId);
-      return pending;
-    }
-  );
+  const model = beginDictationPrewarm(LOCAL_CLEANUP, {}, (modelId) => {
+    calls.push(modelId);
+    return pending;
+  });
 
   assert.equal(model, "qwen3-8b-q4_k_m");
   assert.deepEqual(calls, ["qwen3-8b-q4_k_m"]);
@@ -209,9 +199,7 @@ test("dictation pre-warm reports an unsuccessful result without throwing", async
   );
   await new Promise((resolve) => setImmediate(resolve));
 
-  assert.deepEqual(failures, [
-    { error: "model missing", model: "qwen3-8b-q4_k_m" },
-  ]);
+  assert.deepEqual(failures, [{ error: "model missing", model: "qwen3-8b-q4_k_m" }]);
 });
 
 // Before the shared rule, only cleanup and the Voice Assistant counted, so
