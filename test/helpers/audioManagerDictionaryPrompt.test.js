@@ -281,7 +281,7 @@ test("paths with no provider limit still send a long personal list whole", async
     assert.ok(prompt.endsWith(", Piha"));
   });
 
-  await t.test("local whisper is sent the same string the echo check reads", async () => {
+  await t.test("local Whisper receives the complete vocabulary in a sentence", async () => {
     setSettings(
       dictionarySettings({
         useLocalWhisper: true,
@@ -300,8 +300,8 @@ test("paths with no provider limit still send a long personal list whole", async
     const result = await manager.processWithLocalWhisper(audioBlob(), "base", {});
 
     assert.equal(result.success, true);
-    assert.equal(seen[0], manager.getCustomDictionaryPrompt());
-    assert.ok(seen[0].endsWith(", Piha"));
+    assert.equal(seen[0], `Vocabulary includes ${manager.getCustomDictionaryPrompt()}.`);
+    assert.ok(seen[0].endsWith(", Piha."));
   });
 });
 

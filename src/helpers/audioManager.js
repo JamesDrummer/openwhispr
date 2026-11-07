@@ -2683,7 +2683,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         options.language = language;
       }
 
-      const customDictionaryPrompt = this.getCustomDictionaryPrompt(settings);
+      const customDictionaryPrompt = this.getCustomDictionaryPrompt();
       const dictionaryPrompt = this.getWhisperPrompt(settings, customDictionaryPrompt);
       let initialPrompt = dictionaryPrompt;
       // Whisper can continue a bare vocabulary list instead of decoding the
