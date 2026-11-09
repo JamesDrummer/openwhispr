@@ -3,6 +3,7 @@ const path = require("path");
 const EventEmitter = require("events");
 const fs = require("fs");
 const debugLogger = require("./debugLogger");
+const { killProcess } = require("../utils/process");
 
 const POLL_INTERVAL_MS = 500;
 const INITIAL_QUERY_DELAY_MS = 500; // Wait for paste to settle in target app
@@ -10,6 +11,7 @@ const INITIAL_QUERY_RETRIES = 4; // Retry if AXValue is empty (paste not yet pro
 const INITIAL_QUERY_RETRY_DELAY_MS = 300;
 const ACTIVATE_CONFIRM_RETRIES = 6; // Poll the frontmost app until activation lands
 const ACTIVATE_CONFIRM_DELAY_MS = 25;
+const TARGET_SCRIPT_TIMEOUT_MS = 2000;
 // One dictation triggers target captures from several call sites (hotkey press,
 // toggle path, recording start) within a few hundred ms; reuse the result
 // across that burst. Kept short so back-to-back dictations in different apps
@@ -38,6 +40,21 @@ function isPersistentAxNoValueFailure(stderr) {
   if (text.includes("Got focused element")) return false;
   const attemptCodes = text.match(/\(error: -?\d+\)/g) || [];
   return attemptCodes.length > 0 && attemptCodes.every((code) => code === "(error: -25212)");
+}
+
+function runTargetScript(script) {
+  return new Promise((resolve) => {
+    const child = execFile("osascript", ["-l", "JavaScript", "-e", script], (error, stdout) => {
+      clearTimeout(deadline);
+      resolve(error ? null : stdout);
+    });
+    // execFile's timeout sends a signal but still waits for the child to exit.
+    // A stalled macOS service can keep osascript in the kernel after that signal.
+    const deadline = setTimeout(() => {
+      resolve(null);
+      killProcess(child, "SIGKILL");
+    }, TARGET_SCRIPT_TIMEOUT_MS);
+  });
 }
 
 // Monitoring is strictly read-only: never write AXEnhancedUserInterface (or any
@@ -141,24 +158,13 @@ class TextEditMonitor extends EventEmitter {
   /**
    * macOS: resolve the frontmost app's PID, or null if it can't be read.
    */
-  _readFrontmostPid() {
-    return new Promise((resolve) => {
-      if (process.platform !== "darwin") {
-        resolve(null);
-        return;
-      }
-      const script =
-        'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier';
-      execFile(
-        "osascript",
-        ["-l", "JavaScript", "-e", script],
-        { timeout: 2000 },
-        (err, stdout) => {
-          const pid = err ? NaN : parseInt(stdout.trim(), 10);
-          resolve(isNaN(pid) ? null : pid);
-        }
-      );
-    });
+  async _readFrontmostPid() {
+    if (process.platform !== "darwin") return null;
+    const output = await runTargetScript(
+      'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier'
+    );
+    const pid = parseInt(output, 10);
+    return Number.isNaN(pid) ? null : pid;
   }
 
   /**
@@ -167,17 +173,14 @@ class TextEditMonitor extends EventEmitter {
    * runningApplications because NSRunningApplication's PID lookup returns nil under JXA.
    */
   _activateApp(pid) {
-    return new Promise((resolve) => {
-      const script = `
+    return runTargetScript(`
         ObjC.import("AppKit");
         const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
         for (let i = 0; i < apps.count; i++) {
           const a = apps.objectAtIndex(i);
           if (a.processIdentifier === ${pid}) { a.activateWithOptions(3); break; }
         }
-      `;
-      execFile("osascript", ["-l", "JavaScript", "-e", script], { timeout: 2000 }, () => resolve());
-    });
+      `);
   }
 
   /**
@@ -196,12 +199,15 @@ class TextEditMonitor extends EventEmitter {
 
   async activatePid(pid) {
     if (process.platform !== "darwin" || !pid) return false;
-    if ((await this._readFrontmostPid()) === pid) return true;
+    const frontmostPid = await this._readFrontmostPid();
+    if (frontmostPid === pid) return true;
+    if (frontmostPid === null || (await this._activateApp(pid)) === null) return false;
 
-    await this._activateApp(pid);
     for (let i = 0; i < ACTIVATE_CONFIRM_RETRIES; i++) {
       await new Promise((resolve) => setTimeout(resolve, ACTIVATE_CONFIRM_DELAY_MS));
-      if ((await this._readFrontmostPid()) === pid) {
+      const currentPid = await this._readFrontmostPid();
+      if (currentPid === null) return false;
+      if (currentPid === pid) {
         debugLogger.debug("[TextEditMonitor] Activated target PID", { pid });
         return true;
       }

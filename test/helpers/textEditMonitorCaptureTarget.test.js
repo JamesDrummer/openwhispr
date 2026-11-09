@@ -1,9 +1,37 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 
 const TextEditMonitor = require("../../src/helpers/textEditMonitor");
 
 const darwinOnly = { skip: process.platform !== "darwin" };
+
+test(
+  "a stuck macOS helper releases the target capture even if it never exits",
+  darwinOnly,
+  async (t) => {
+    const modulePath = require.resolve("../../src/helpers/textEditMonitor");
+    const originalModule = require.cache[modulePath];
+    t.after(() => {
+      require.cache[modulePath] = originalModule;
+    });
+    delete require.cache[modulePath];
+    const kill = t.mock.fn();
+    const exec = t.mock.method(childProcess, "execFile", () => ({ exitCode: null, kill }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const Monitor = require(modulePath);
+    const monitor = new Monitor();
+
+    const first = monitor.captureTargetPid();
+    t.mock.timers.tick(2000);
+    assert.equal(await first, null);
+    assert.equal(kill.mock.callCount(), 1);
+
+    const next = monitor.captureTargetPid();
+    exec.mock.calls[1].arguments[2](null, "4242");
+    assert.equal(await next, 4242);
+  }
+);
 
 function stubFrontmostPid(monitor, pid) {
   let invocations = 0;
