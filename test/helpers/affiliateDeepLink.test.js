@@ -47,6 +47,7 @@ function loadMain(t, platform, argv = [], { enabled = true } = {}) {
     require: () => affiliateLinks,
     URL,
     OAUTH_PROTOCOL: "openwhispr",
+    APP_CHANNEL: "production",
     isLiveWindow: (window) => !!window,
     debugLogger: { error: (message) => assert.fail(message), info() {} },
     environmentManager: { getStartMinimized: () => true },

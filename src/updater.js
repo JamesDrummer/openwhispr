@@ -20,7 +20,6 @@ class UpdateManager {
     this.updateCheckInterval = null;
     this.windowManager = null;
     this.isCustomBuild = process.env.OPENWHISPR_CHANNEL === "custom";
-    this.updatesDisabled = process.env.NODE_ENV === "development" || this.isCustomBuild;
     // null until the renderer syncs the preference, so nothing downloads unasked.
     this.autoUpdatesEnabled = null;
     this.getPolicy = getPolicy;
@@ -54,6 +53,10 @@ class UpdateManager {
 
   setWindowManager(windowManager) {
     this.windowManager = windowManager;
+  }
+
+  get updatesDisabled() {
+    return this.isCustomBuild || process.env.NODE_ENV === "development";
   }
 
   setupAutoUpdater() {

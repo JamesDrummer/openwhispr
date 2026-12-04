@@ -1415,9 +1415,8 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         settings,
         forceSystemDefault: forceDefaultMic,
         refreshSystemDefault: forceDefaultMic || refreshSystemDefault,
-        // Ordinary recording uses Chromium's live default input directly.
-        // Recovery can still wait for the native default lookup when needed.
-        resolveNativeSystemDefault: waitForSystemDefault,
+        // Use a settled native result when available, but never wait for it
+        // when opening a new recording. Mid-recording recovery may wait.
         waitForSystemDefault,
       });
       const deviceId = resolution.device?.deviceId;
