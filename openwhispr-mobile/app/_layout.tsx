@@ -31,11 +31,21 @@ import { useAnonymousOnboardingSession } from '@/hooks/useAnonymousOnboardingSes
 import { useGuestPrivateMode } from '@/hooks/useGuestPrivateMode';
 import { runMigrations } from '@/db/migrate';
 import { initSentry, Sentry } from '@/lib/sentry';
-import { initAppsFlyer, refreshAppsFlyerTrackingAuthorization } from '@/lib/appsflyer';
+import {
+  initAppsFlyer,
+  recheckAppsFlyerTrackingAuthorization,
+  refreshAppsFlyerTrackingAuthorization,
+} from '@/lib/appsflyer';
 import { initSyncTriggers } from '@/sync/syncEngine';
+import { initProductEvents } from '@/lib/productEvents';
+import { getCachedSession, type CachedSession } from '@/lib/authClient';
 import { PermissionAlertMount } from '@/components/ui/PermissionAlert';
 import { startKeyboardToneSync } from '@/lib/keyboardToneSync';
 import { startKeyboardAgentSync } from '@/lib/keyboardAgentSync';
+import { startKeyboardCredentialSync } from '@/lib/keyboardCredentialSync';
+import { startKeyboardDirectSync } from '@/lib/keyboardDirectSync';
+import { startKeyboardTypingSync } from '@/lib/keyboardTypingSync';
+import { startKeyboardDirectOutbox } from '@/lib/keyboardDirectOutbox';
 import { startKeyboardFullAccessProbe } from '@/lib/keyboardFullAccessProbe';
 import { OpenWhisprSuperwallProvider } from '@/components/superwall/OpenWhisprSuperwallProvider';
 import { eraseProviderCredentialsFromPreviousInstall } from '@/services/providers/ProviderCredentials';
@@ -47,7 +57,11 @@ runMigrations();
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 function RootLayout() {
-  useKeyboardHandoff();
+  const [keyboardStartup, setKeyboardStartup] = useState<{
+    ready: boolean;
+    session: CachedSession | null;
+  }>({ ready: false, session: null });
+  useKeyboardHandoff(keyboardStartup.ready, keyboardStartup.session);
   useRevenueCatIdentity();
   useAnonymousOnboardingSession();
   useAffiliateAttribution();
@@ -87,18 +101,32 @@ function RootLayout() {
   };
 
   useEffect(() => {
+    let mounted = true;
+    const cachedSession = getCachedSession();
     initialize();
-    loadConfig();
-    hydrateOnboarding();
+    // Restore local capture state before starting, independently of auth's network request.
+    Promise.allSettled([loadConfig(), hydrateOnboarding(), cachedSession]).then((results) => {
+      if (!mounted) return;
+      const session = results[2];
+      setKeyboardStartup({
+        ready: true,
+        session: session.status === 'fulfilled' ? session.value : null,
+      });
+    });
     startRetiredPromptSweep();
     // A failure leaves the install unmarked, so the next key access retries the erase.
     eraseProviderCredentialsFromPreviousInstall().catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
   }, [initialize, loadConfig, hydrateOnboarding]);
 
   useEffect(() => {
     let started = false;
     let stopTone: (() => void) | undefined;
     let stopAgent: (() => void) | undefined;
+    let stopDirect: (() => void) | undefined;
+    let stopTyping: (() => void) | undefined;
     let stopFullAccessProbe: (() => void) | undefined;
     // Waits for config to hydrate so the probe's Sentry events respect the
     // user's Usage Analytics preference rather than the pre-hydration default.
@@ -108,6 +136,8 @@ function RootLayout() {
         started = true;
         stopTone = startKeyboardToneSync();
         stopAgent = startKeyboardAgentSync();
+        stopDirect = startKeyboardDirectSync();
+        stopTyping = startKeyboardTypingSync();
         stopFullAccessProbe = startKeyboardFullAccessProbe();
       }
     };
@@ -118,13 +148,22 @@ function RootLayout() {
       unsubscribe();
       stopTone?.();
       stopAgent?.();
+      stopDirect?.();
+      stopTyping?.();
       stopFullAccessProbe?.();
     };
   }, []);
 
   useEffect(() => {
     initSyncTriggers();
+    initProductEvents();
   }, []);
+
+  // Keeps the keyboard's copy of the session in step with sign-in, sign-out and account changes.
+  useEffect(() => startKeyboardCredentialSync(), []);
+
+  // Brings dictations the keyboard finished on its own into History.
+  useEffect(() => startKeyboardDirectOutbox(), []);
 
   // After an interactive sign-in (AuthScreen was shown, then auth completed),
   // land on home instead of restoring the route that was active before — e.g. the
@@ -154,8 +193,9 @@ function RootLayout() {
   // Returning to a still-in-memory app (background→foreground) should land on
   // Home, not wherever it was suspended (e.g. the Account screen). Cold launches
   // go through app/index.tsx; warm resume never re-resolves "/", so it needs this
-  // explicit reset. Tracking an actual 'background' first ignores transient
-  // 'inactive' flickers (control center, notifications). `resolveResumeAction`
+  // explicit reset. Tracking an actual 'background' first keeps transient
+  // 'inactive' flickers (control center, notifications) from resetting it; those
+  // returns only re-read ATT. `resolveResumeAction`
   // owns the guard list — flows that drive their own navigation (keyboard
   // handoff, calendar auth, Stripe link-out) opt out of the reset there.
   useEffect(() => {
@@ -165,15 +205,20 @@ function RootLayout() {
         backgrounded = true;
         return;
       }
-      if (state === 'active') {
-        // ATT can change in iOS Settings while the app is backgrounded. Reapply
-        // that system decision before allowing any further attribution events.
-        refreshAppsFlyerTrackingAuthorization().catch((error: unknown): void => {
-          Sentry.captureException(error);
-        });
+      const reportAttError = (error: unknown): void => {
+        Sentry.captureException(error);
+      };
+      if (state === 'active' && !backgrounded) {
+        // An inactive return (the StoreKit sheet, Face ID, or a paywall's own
+        // tracking prompt) re-reads ATT without the stop and pending window of a
+        // full refresh, so a purchase completing right now keeps its link.
+        recheckAppsFlyerTrackingAuthorization().catch(reportAttError);
       }
       if (state === 'active' && backgrounded) {
         backgrounded = false;
+        // ATT can change in iOS Settings while the app is backgrounded. Reapply
+        // that system decision before allowing any further attribution events.
+        refreshAppsFlyerTrackingAuthorization().catch(reportAttError);
         const { resetToHome, refreshUsage } = resolveResumeAction(homeRouteRef.current.onHome);
         if (refreshUsage) {
           const usageStore = useUsageStore.getState();

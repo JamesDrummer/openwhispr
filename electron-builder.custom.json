@@ -8,7 +8,7 @@
   "extraMetadata": {
     "openwhisprChannel": "custom",
     "openwhisprFeatureSet": "model-warmth-v1",
-    "openwhisprUpstreamBase": "b9e9ebefac4b961456c269164a93ddfdd53438b9"
+    "openwhisprUpstreamBase": "84dd025d4c0b3974e63f8687421fc4a28e24c0d9"
   },
   "protocols": [
     {
@@ -28,7 +28,7 @@
       "CFBundleDisplayName": "OpenWhispr Custom",
       "OpenWhisprChannel": "custom",
       "OpenWhisprFeatureSet": "model-warmth-v1",
-      "OpenWhisprUpstreamBase": "b9e9ebefac4b961456c269164a93ddfdd53438b9",
+      "OpenWhisprUpstreamBase": "84dd025d4c0b3974e63f8687421fc4a28e24c0d9",
       "NSMicrophoneUsageDescription": "OpenWhispr Custom uses the microphone to capture your voice for transcription.",
       "NSAudioCaptureUsageDescription": "OpenWhispr Custom uses system audio to capture other participants' audio from calls and meetings.",
       "NSAccessibilityUsageDescription": "OpenWhispr Custom needs accessibility permissions to paste transcribed text into other applications."

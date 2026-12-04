@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const {
+  CONFIG_REFRESH_MS,
   ENTERPRISE_TRANSCRIPTION_SCOPE,
   resolveManagedEnterpriseScope,
   validateManagedEnterpriseEnvelope,
@@ -10,7 +11,6 @@ const { AuthContextError } = require("./cloudApiRequest");
 const { CLIENT_CAPABILITIES } = require("./policyRequestHeaders");
 
 const CONFIG_CACHE_VERSION = 1;
-const CONFIG_REFRESH_MS = 5 * 60 * 1000;
 const CREDENTIAL_REFRESH_WINDOW_MS = 60 * 1000;
 const AZURE_SCOPE = "https://cognitiveservices.azure.com/.default";
 
@@ -44,9 +44,20 @@ function readCache(cachePath) {
   }
 }
 
+function credentialPrefix(cacheKey) {
+  return cacheKey.split("\n", 2).join("\n");
+}
+
 function writeCache(cachePath, identity, config) {
   const envelope = readCache(cachePath);
-  const entries = envelope.entries.filter((entry) => entry?.key !== identity.cacheKey);
+  // A rotated or replaced credential never matches its old entries again.
+  const prefix = credentialPrefix(identity.cacheKey);
+  const entries = envelope.entries.filter((entry) => {
+    if (typeof entry?.key !== "string" || entry.key === identity.cacheKey) return false;
+    return (
+      !entry.key.startsWith(`${identity.apiOrigin}\n`) || credentialPrefix(entry.key) === prefix
+    );
+  });
   entries.push({ key: identity.cacheKey, workspaceId: identity.workspaceId, config });
   fs.writeFileSync(cachePath, JSON.stringify({ version: CONFIG_CACHE_VERSION, entries }), {
     mode: 0o600,
@@ -663,4 +674,4 @@ function createEnterpriseIdentityManager({
   return { getConfig, resolveProvider, clear };
 }
 
-module.exports = { createEnterpriseIdentityManager };
+module.exports = { createEnterpriseIdentityManager, CONFIG_REFRESH_MS };

@@ -109,97 +109,14 @@ test("the server has no consumer once no scope runs locally", async () => {
   }
 });
 
-test("ordinary dictation pre-warms its enabled local cleanup model", async () => {
-  const { resolveDictationPrewarmModel } = await load();
-
-  assert.equal(resolveDictationPrewarmModel(LOCAL_CLEANUP), "qwen3-8b-q4_k_m");
-});
-
-test("dictation pre-warm uses local mode rather than the catalog provider id", async () => {
-  const { resolveDictationPrewarmModel } = await load();
-
-  assert.equal(
-    resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupProvider: "qwen" }),
-    "qwen3-8b-q4_k_m"
-  );
-});
-
-test("dictation pre-warm skips disabled, non-local, and missing cleanup models", async () => {
-  const { resolveDictationPrewarmModel } = await load();
-
-  assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, useCleanupModel: false }), "");
-  assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupMode: "providers" }), "");
-  assert.equal(resolveDictationPrewarmModel({ ...LOCAL_CLEANUP, cleanupModel: "  " }), "");
-});
-
-test("dictation pre-warm leaves voice-agent and translation model routing alone", async () => {
-  const { resolveDictationPrewarmModel } = await load();
-
-  assert.equal(resolveDictationPrewarmModel(LOCAL_CLEANUP, { voiceAgentRequested: true }), "");
-  assert.equal(resolveDictationPrewarmModel(LOCAL_CLEANUP, { translationRequested: true }), "");
-});
-
-test("dictation pre-warm returns immediately while model startup is pending", async () => {
-  const { beginDictationPrewarm } = await load();
-  let settle;
-  const pending = new Promise((resolve) => {
-    settle = resolve;
-  });
-  const calls = [];
-
-  const model = beginDictationPrewarm(LOCAL_CLEANUP, {}, (modelId) => {
-    calls.push(modelId);
-    return pending;
-  });
-
-  assert.equal(model, "qwen3-8b-q4_k_m");
-  assert.deepEqual(calls, ["qwen3-8b-q4_k_m"]);
-  settle({ success: true });
-  await pending;
-});
-
-test("dictation pre-warm contains synchronous and asynchronous bridge failures", async () => {
-  const { beginDictationPrewarm } = await load();
-  const failures = [];
-
-  assert.doesNotThrow(() =>
-    beginDictationPrewarm(
-      LOCAL_CLEANUP,
-      {},
-      () => {
-        throw new Error("synchronous bridge failure");
-      },
-      (error, model) => failures.push({ message: error.message, model })
-    )
-  );
-
-  beginDictationPrewarm(
-    LOCAL_CLEANUP,
-    {},
-    () => Promise.reject(new Error("asynchronous bridge failure")),
-    (error, model) => failures.push({ message: error.message, model })
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.deepEqual(failures, [
-    { message: "synchronous bridge failure", model: "qwen3-8b-q4_k_m" },
-    { message: "asynchronous bridge failure", model: "qwen3-8b-q4_k_m" },
-  ]);
-});
-
-test("dictation pre-warm reports an unsuccessful result without throwing", async () => {
-  const { beginDictationPrewarm } = await load();
-  const failures = [];
-
-  beginDictationPrewarm(
-    LOCAL_CLEANUP,
-    {},
-    async () => ({ success: false, error: "model missing" }),
-    (error, model) => failures.push({ error, model })
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.deepEqual(failures, [{ error: "model missing", model: "qwen3-8b-q4_k_m" }]);
+test("ordinary dictation selects only its enabled local cleanup model", async () => {
+  const { resolveLocalServerNeeds } = await load();
+  const cleanup = (overrides) =>
+    resolveLocalServerNeeds({ ...LOCAL_CLEANUP, ...overrides }).cleanup;
+  assert.equal(cleanup({ cleanupProvider: "qwen" }), "qwen3-8b-q4_k_m");
+  assert.equal(cleanup({ useCleanupModel: false }), "");
+  assert.equal(cleanup({ cleanupMode: "providers" }), "");
+  assert.equal(cleanup({ cleanupModel: "  " }), "");
 });
 
 // Before the shared rule, only cleanup and the Voice Assistant counted, so
@@ -280,4 +197,53 @@ test("with no model loaded, the server stops only when nothing is needed", async
 
   assert.equal(shouldStopLocalServer({ models: [] }, null), true);
   assert.equal(shouldStopLocalServer({ models: ["qwen3-8b-q4_k_m"] }, null), false);
+});
+
+// --- launch pre-warm -----------------------------------------------------
+//
+// The server holds one model at a time. Pre-warming two different models at
+// launch would load one only to replace it with the other, leaving whichever
+// start ran second resident.
+
+test("launch pre-warms the cleanup model when both scopes run different local models", async () => {
+  const { resolvePrewarmModel } = await load();
+
+  assert.equal(
+    resolvePrewarmModel({
+      cleanupProvider: "local",
+      cleanupModel: "qwen3-8b-q4_k_m",
+      dictationAgentProvider: "local",
+      dictationAgentModel: "gemma-4-e4b-it-q4_k_m",
+    }),
+    "qwen3-8b-q4_k_m"
+  );
+});
+
+test("launch pre-warms the Voice Assistant model when only it runs locally", async () => {
+  const { resolvePrewarmModel } = await load();
+
+  assert.equal(
+    resolvePrewarmModel({
+      cleanupProvider: "openwhispr",
+      cleanupModel: "",
+      dictationAgentProvider: "local",
+      dictationAgentModel: "gemma-4-e4b-it-q4_k_m",
+    }),
+    "gemma-4-e4b-it-q4_k_m"
+  );
+});
+
+test("launch pre-warms nothing when no scope has a local model", async () => {
+  const { resolvePrewarmModel } = await load();
+
+  // A local provider without a model name has nothing to load.
+  assert.equal(
+    resolvePrewarmModel({
+      cleanupProvider: "local",
+      cleanupModel: "",
+      dictationAgentProvider: "openwhispr",
+      dictationAgentModel: "",
+    }),
+    ""
+  );
 });

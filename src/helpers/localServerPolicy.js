@@ -40,43 +40,22 @@ export function resolveLocalServerNeeds({
   return { cleanup, dictationAgent, models };
 }
 
+// The one model launch pre-warms. The server holds a single model, so warming
+// both scopes' models would load one only to replace it with the other. Cleanup
+// runs on every dictation; the Voice Assistant only when summoned.
+export function resolvePrewarmModel({
+  cleanupProvider,
+  cleanupModel,
+  dictationAgentProvider,
+  dictationAgentModel,
+}) {
+  if (cleanupProvider === "local" && cleanupModel) return cleanupModel;
+  if (dictationAgentProvider === "local" && dictationAgentModel) return dictationAgentModel;
+  return "";
+}
+
 // The server holds one model, so it can also go when no scope needs the model
 // it has loaded: the next local request reloads it with the right one anyway.
 export function shouldStopLocalServer({ models }, loadedModelId) {
   return loadedModelId ? !models.includes(loadedModelId) : models.length === 0;
-}
-
-// Ordinary dictation can predict its cleanup model before audio is transcribed,
-// allowing model loading to overlap speech capture. Explicit voice-agent and
-// translation routes may use another model in the shared llama-server, so they
-// deliberately skip this cleanup-specific warm-up.
-export function resolveDictationPrewarmModel(
-  { useCleanupModel, cleanupMode, cleanupModel },
-  { voiceAgentRequested = false, translationRequested = false } = {}
-) {
-  if (voiceAgentRequested || translationRequested) return "";
-  if (!useCleanupModel || cleanupMode !== "local") return "";
-  return cleanupModel?.trim() || "";
-}
-
-// Start a best-effort warm-up without putting model availability on the
-// recording path. This deliberately returns before the bridge promise settles
-// and contains both synchronous bridge errors and asynchronous failures.
-export function beginDictationPrewarm(settings, route, prewarm, onFailure = () => {}) {
-  const model = resolveDictationPrewarmModel(settings, route);
-  if (!model || typeof prewarm !== "function") return "";
-
-  try {
-    void Promise.resolve(prewarm(model))
-      .then((result) => {
-        if (!result?.success) {
-          onFailure(result?.error, model);
-        }
-      })
-      .catch((error) => onFailure(error, model));
-  } catch (error) {
-    onFailure(error, model);
-  }
-
-  return model;
 }
