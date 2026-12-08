@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2, Mail } from "lucide-react";
+import { Loader2, Mail } from "../icons";
 import {
   Dialog,
   DialogContent,
@@ -15,19 +15,19 @@ import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { useToast } from "../ui/useToast";
 import { CloudApiError } from "../../services/cloudApi";
-import { WorkspacesService, type EnterpriseUpgradePreview } from "../../services/WorkspacesService";
+import { WorkspacesService, type PlanChangePreview } from "../../services/WorkspacesService";
 import { useBillingRefreshOnReturn } from "../../hooks/useBillingRefreshOnReturn";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import {
   canSelfServeEnterprise,
   canUpgradeWorkspaceToEnterprise,
 } from "../../lib/workspaceBilling";
+import { CONTACT_SALES_URL } from "../../lib/contactSales";
 import { formatAmount } from "../../utils/formatAmount";
-import { openExternalLink } from "../../utils/externalLinks";
+import { openExternalUrl } from "../../utils/externalLinks";
 import type { Workspace } from "../../types/electron";
 
 const SEAT_LIMIT = 500;
-const CONTACT_SALES_URL = "https://openwhispr.com/contact-sales";
 
 // The API's coded billing refusals, localized; uncoded errors fall back to
 // the server's own message.
@@ -48,6 +48,9 @@ interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   workspaces: Workspace[];
+  /** Selected when the dialog opens, if it is one of the eligible workspaces. */
+  initialWorkspaceId?: string;
+  initialBillingInterval?: "monthly" | "annual";
   onRefreshEntitlement?: () => Promise<void> | void;
 }
 
@@ -55,13 +58,15 @@ export default function EnterpriseCheckoutDialog({
   open,
   onOpenChange,
   workspaces,
+  initialWorkspaceId,
+  initialBillingInterval = "monthly",
   onRefreshEntitlement,
 }: Props) {
   const { t } = useTranslation();
   const { toast } = useToast();
   const refresh = useWorkspaceStore((s) => s.refresh);
   const armRefreshOnReturn = useBillingRefreshOnReturn(() => {
-    void refresh();
+    void refresh({ fresh: true });
     void onRefreshEntitlement?.();
   });
 
@@ -76,9 +81,9 @@ export default function EnterpriseCheckoutDialog({
     [workspaces]
   );
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
-  const [billingInterval, setBillingInterval] = useState<"monthly" | "annual">("monthly");
+  const [billingInterval, setBillingInterval] = useState(initialBillingInterval);
   const [submitting, setSubmitting] = useState(false);
-  const [upgradePreview, setUpgradePreview] = useState<EnterpriseUpgradePreview | null>(null);
+  const [upgradePreview, setUpgradePreview] = useState<PlanChangePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewAttempt, setPreviewAttempt] = useState(0);
@@ -90,8 +95,9 @@ export default function EnterpriseCheckoutDialog({
 
   useEffect(() => {
     if (open) {
-      setWorkspaceId(null);
-      setBillingInterval("monthly");
+      // An id that isn't eligible falls through to the first eligible workspace below.
+      setWorkspaceId(initialWorkspaceId ?? null);
+      setBillingInterval(initialBillingInterval);
       setSeats(seatsInUse);
     }
     // Reset to defaults on every open; seatsInUse is read, not watched.
@@ -144,7 +150,7 @@ export default function EnterpriseCheckoutDialog({
         tier: "enterprise",
         additionalSeats: seats - seatsInUse,
       });
-      openExternalLink(url);
+      await openExternalUrl(url, t("settingsPage.account.checkout.couldNotOpenDescription"));
       armRefreshOnReturn();
       onOpenChange(false);
     } catch (error) {
@@ -163,7 +169,7 @@ export default function EnterpriseCheckoutDialog({
     setSubmitting(true);
     try {
       await WorkspacesService.upgradeToEnterprise(selected.id);
-      await refresh();
+      await refresh({ fresh: true });
       await onRefreshEntitlement?.();
       toast({
         title: t("settingsPage.enterpriseCheckout.upgradedTitle"),
@@ -231,7 +237,7 @@ export default function EnterpriseCheckoutDialog({
                 </div>
               ) : upgradePreview ? (
                 <>
-                  <div className="rounded-lg border border-border/50 divide-y divide-border/40">
+                  <div className="rounded-lg border border-border/70 divide-y divide-border/60">
                     <div className="flex justify-between px-3 py-2 text-xs">
                       <span className="text-muted-foreground">
                         {t("settingsPage.enterpriseCheckout.proratedCharge")}
@@ -262,7 +268,7 @@ export default function EnterpriseCheckoutDialog({
                   </p>
                 </>
               ) : previewError ? (
-                <div className="space-y-2 rounded-lg border border-border/50 px-3 py-3">
+                <div className="space-y-2 rounded-lg border border-border/70 px-3 py-3">
                   <p className="text-xs font-medium">
                     {t("settingsPage.enterpriseCheckout.errors.previewFailed")}
                   </p>
@@ -307,6 +313,7 @@ export default function EnterpriseCheckoutDialog({
                         key={option}
                         type="button"
                         size="sm"
+                        aria-pressed={billingInterval === option}
                         variant={billingInterval === option ? "default" : "outline"}
                         onClick={() => setBillingInterval(option)}
                       >
@@ -340,7 +347,7 @@ export default function EnterpriseCheckoutDialog({
                 onClick={() => void handleUpgrade()}
                 disabled={submitting || !upgradePreview}
               >
-                {submitting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                {submitting && <Loader2 className="me-1.5 h-3.5 w-3.5 animate-spin" />}
                 {t("settingsPage.enterpriseCheckout.upgradeCta")}
               </Button>
             ) : (
@@ -349,13 +356,13 @@ export default function EnterpriseCheckoutDialog({
                 onClick={() => void handleCheckout()}
                 disabled={submitting || !selected || !seatsValid}
               >
-                {submitting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                {submitting && <Loader2 className="me-1.5 h-3.5 w-3.5 animate-spin" />}
                 {t("settingsPage.enterpriseCheckout.continueCta")}
               </Button>
             )
           ) : (
             <Button size="sm" onClick={() => window.electronAPI?.openExternal?.(CONTACT_SALES_URL)}>
-              <Mail className="mr-1.5 h-3.5 w-3.5" />
+              <Mail className="me-1.5 h-3.5 w-3.5" />
               {t("settingsPage.account.pricing.enterprise.cta")}
             </Button>
           )}

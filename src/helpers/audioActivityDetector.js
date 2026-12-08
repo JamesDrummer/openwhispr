@@ -10,20 +10,88 @@ const execAsync = promisify(exec);
 const CHECK_INTERVAL_MS = process.platform === "win32" ? 15 * 1000 : 3 * 1000;
 const SUSTAINED_THRESHOLD_CHECKS = 2;
 const SUSTAINED_EVENT_DRIVEN_MS = 2 * 1000;
+// How long past the sustained threshold a prompt waits for its captures' apps
+// to be named (a process listing can take seconds on a busy Mac), and how
+// often it looks again meanwhile.
+const APP_LOOKUP_GRACE_MS = 3 * 1000;
+const APP_LOOKUP_RECHECK_MS = 250;
 const COOLDOWN_MS = 5 * 60 * 1000;
 const INACTIVE_RESET_MS = 60 * 1000;
 // PipeWire/PulseAudio emit 'change' subscribe events several times a second on
 // cork/volume churn, and every reconcile forks a pactl subprocess.
 const LINUX_RECONCILE_MIN_SPACING_MS = 1000;
+// macOS has no polling fallback, so a lost listener is respawned instead.
+const LISTENER_RESPAWN_BASE_MS = 5 * 1000;
+const LISTENER_RESPAWN_MAX_MS = 60 * 1000;
 const EXEC_OPTS = { timeout: 5000, encoding: "utf8" };
+
+// Peak-detect streams (e.g. PlasmaPA volume meters) carry levels, not audio,
+// and stay open as long as the meter's process lives. PipeWire marks them as
+// monitors even when they watch a microphone; PulseAudio gives them the peaks
+// resampler, which it uses for nothing else.
+function isLinuxPeakMeterSourceOutput(sourceOutput) {
+  return (
+    sourceOutput?.properties?.["stream.monitor"] === "true" ||
+    sourceOutput?.resample_method === "peaks"
+  );
+}
+
+function isLinuxMeetingPromptSourceOutput(sourceOutput) {
+  const properties = sourceOutput?.properties ?? {};
+  return (
+    properties["media.role"] !== "production" &&
+    properties["stream.capture.sink"] !== "true" &&
+    !isLinuxPeakMeterSourceOutput(sourceOutput)
+  );
+}
+
+// Every pid holding a capture stream, and those whose streams are all
+// production or sink-monitor capture, which are not meeting evidence. Peak
+// meters are left out of both, so they neither prompt nor hold the mic for
+// auto-end. `attributed` says whether any stream carried a pid at all.
+function classifyLinuxCapturePids(sourceOutputs) {
+  const capturePids = new Set();
+  const meetingCapturePids = new Set();
+  let attributed = false;
+  for (const sourceOutput of sourceOutputs) {
+    // Audio-server plumbing (module-echo-cancel, loopbacks) legitimately
+    // lacks application.process.id — client streams always carry it. Skip
+    // such streams instead of surrendering PID reliability, or systems
+    // with these modules loaded could never arm auto-end.
+    const processId = Number(sourceOutput?.properties?.["application.process.id"]);
+    if (!Number.isInteger(processId) || processId <= 0) continue;
+    attributed = true;
+    if (isLinuxPeakMeterSourceOutput(sourceOutput)) continue;
+    capturePids.add(processId);
+    if (isLinuxMeetingPromptSourceOutput(sourceOutput)) meetingCapturePids.add(processId);
+  }
+  const nonMeetingCapturePids = new Set(
+    [...capturePids].filter((processId) => !meetingCapturePids.has(processId))
+  );
+  return { capturePids, nonMeetingCapturePids, attributed };
+}
 
 class AudioActivityDetector extends EventEmitter {
   // `getExcludedProcessIds` lists every pid whose mic use is OpenWhispr's own:
   // the Electron process tree by default, plus any live capture helpers when
-  // main.js composes them in (see electronProcessIds.js).
-  constructor(getExcludedProcessIds = () => [...getOwnProcessPids()]) {
+  // main.js composes them in (see electronProcessIds.js). `isMeetingAppRunning`
+  // corroborates macOS device activity that cannot be attributed to a process;
+  // without it such activity never prompts. `resolveCaptureApps` maps capture
+  // pids to their apps (see meetingCaptureApps.js), which the prompt names and
+  // the user's ignore list matches; without it no app is named or ignored.
+  constructor(
+    getExcludedProcessIds = () => [...getOwnProcessPids()],
+    isMeetingAppRunning = () => false,
+    resolveCaptureApps = null
+  ) {
     super();
     this._getExcludedProcessIds = getExcludedProcessIds;
+    this._isMeetingAppRunning = isMeetingAppRunning;
+    this._resolveCaptureApps = resolveCaptureApps;
+    this._ignoredAppIds = new Set();
+    // pid -> { id, name }, or null once a lookup found nothing.
+    this._captureApps = new Map();
+    this._resolvingCaptureApps = false;
     this.checkInterval = null;
     this.consecutiveChecks = 0;
     this.audioActiveStart = null;
@@ -33,6 +101,7 @@ class AudioActivityDetector extends EventEmitter {
     this._checking = false;
     this._listenerProcess = null;
     this._activeMicPids = new Set();
+    this._nonMeetingCapturePids = new Set();
     this._activeSources = 0;
     this._sustainedTimer = null;
     this._running = false;
@@ -41,7 +110,10 @@ class AudioActivityDetector extends EventEmitter {
     this._startGeneration = 0;
     this._micWarmHold = false;
     this._lastKnownMicState = false;
+    this._lastKnownMicAttributed = true;
     this._cooldownReevalTimer = null;
+    this._respawnTimer = null;
+    this._respawnAttempts = 0;
     this._linuxOwnershipRequest = 0;
     this._linuxReconcileQueued = false;
     this._linuxReconcileRunning = false;
@@ -104,6 +176,7 @@ class AudioActivityDetector extends EventEmitter {
       this.consecutiveChecks = 0;
       this.audioActiveStart = null;
       this._clearSustainedTimer();
+      this._clearResetTimer();
     } else {
       this._reevaluateAfterGate();
     }
@@ -120,15 +193,30 @@ class AudioActivityDetector extends EventEmitter {
     this.consecutiveChecks = 0;
     this.audioActiveStart = null;
     this._clearSustainedTimer();
+    if (active) this._clearResetTimer();
     if (!active) {
       this._reevaluateAfterGate();
     }
     debugLogger.debug("Mic warm-hold state changed", { active }, "meeting");
   }
 
+  // Unattributed device activity is gated on a running meeting app, so an app
+  // launching after the device edge is one more gate lifting.
+  notifyMeetingAppsChanged() {
+    if (!this._lastKnownMicAttributed) this._reevaluateAfterGate();
+  }
+
+  // Apps the user marked "not a meeting" (ids from meetingCaptureApps.js). Their
+  // captures never prompt, though auto-end still counts them as holding the mic.
+  setIgnoredApps(appIds) {
+    this._ignoredAppIds = new Set(appIds);
+    this._reevaluateCaptureApps();
+  }
+
   async start() {
     if (this._running) return;
     this._running = true;
+    this._respawnAttempts = 0;
     const generation = ++this._startGeneration;
 
     const started = await this._tryEventDriven(generation);
@@ -144,11 +232,6 @@ class AudioActivityDetector extends EventEmitter {
     } else {
       this._eventDriven = false;
       this._startPolling();
-      debugLogger.info(
-        "Audio activity detector started (polling)",
-        { intervalMs: CHECK_INTERVAL_MS, threshold: SUSTAINED_THRESHOLD_CHECKS },
-        "meeting"
-      );
     }
   }
 
@@ -156,6 +239,7 @@ class AudioActivityDetector extends EventEmitter {
     if (!this._running) return;
     this._running = false;
     this._killListenerProcess();
+    this._clearRespawnTimer();
     this._clearSustainedTimer();
     this._clearResetTimer();
     this._resetListenerState();
@@ -194,6 +278,14 @@ class AudioActivityDetector extends EventEmitter {
     debugLogger.info("Audio detection prompt reset (no cooldown)", {}, "meeting");
   }
 
+  // The prompted app was marked "not a meeting". A capture that started while
+  // its card was open (a real call) was held back by that prompt, and with the
+  // ignored app gone from the evidence no edge announces it, so look again.
+  releasePrompt() {
+    this.resetPrompt();
+    this._reevaluateAfterGate();
+  }
+
   _reset() {
     this.consecutiveChecks = 0;
     this.audioActiveStart = null;
@@ -210,6 +302,8 @@ class AudioActivityDetector extends EventEmitter {
   // still-running call as gone.
   _resetListenerState() {
     this._activeMicPids.clear();
+    this._nonMeetingCapturePids.clear();
+    this._captureApps.clear();
     this._activeSources = 0;
     this._lastKnownMicState = false;
     this._externalCapturePids.clear();
@@ -304,7 +398,11 @@ class AudioActivityDetector extends EventEmitter {
         }
 
         this._listenerProcess = child;
-        this._readLines(child.stdout, onLine);
+        this._readLines(child.stdout, (line) => {
+          // stdout can still drain after exit or after a replacement listener starts.
+          if (this._listenerProcess !== child || this._isStale(generation)) return;
+          onLine(line);
+        });
         child.stderr.on("data", (data) => {
           debugLogger.debug(`${label} stderr`, { output: data.toString().trim() }, "meeting");
         });
@@ -347,6 +445,7 @@ class AudioActivityDetector extends EventEmitter {
       if (this._running && this._eventDriven) {
         this._eventDriven = false;
         this._startPolling();
+        if (process.platform === "darwin") this._scheduleListenerRespawn();
       }
     };
 
@@ -364,7 +463,7 @@ class AudioActivityDetector extends EventEmitter {
   _tryEventDrivenDarwin(generation) {
     const binaryPath = resolveBundledBinary("macos-mic-listener", "meeting");
     if (!binaryPath) {
-      debugLogger.warn("macos-mic-listener binary not found, will use polling", {}, "meeting");
+      debugLogger.warn("macos-mic-listener binary not found", {}, "meeting");
       return false;
     }
 
@@ -380,24 +479,66 @@ class AudioActivityDetector extends EventEmitter {
   _parseDarwinListenerLine(line) {
     if (!this._running) return;
 
-    if (line === "CAPABILITY PID") {
-      this._setPidScopedCapability(true);
-      return;
-    }
-    if (line === "CAPABILITY AGGREGATE") {
-      this._setPidScopedCapability(false);
-      return;
-    }
-    if (line === "MIC_ACTIVE") {
-      this._onMicStateChanged(true);
-      return;
-    }
-    if (line === "MIC_INACTIVE") {
-      this._onMicStateChanged(false);
+    if (line === "CAPABILITY PID" || line === "CAPABILITY AGGREGATE") {
+      const pidScoped = line === "CAPABILITY PID";
+      debugLogger.info(
+        "macOS microphone detection capability",
+        { capability: pidScoped ? "PID" : "AGGREGATE" },
+        "meeting"
+      );
+      // The lines that follow re-announce every live capture, so state derived
+      // from the previous mode is stale.
+      this._activeMicPids.clear();
+      this._setPidScopedCapability(pidScoped);
+      this._onMicStateChanged(false, pidScoped);
       return;
     }
 
+    // Device-wide activity includes playback on combined input/output devices,
+    // so it is recorded as unattributed and only prompts once a running meeting
+    // app corroborates it (see _evaluateMicState).
+    if (line === "MIC_ACTIVE" || line === "MIC_INACTIVE") {
+      this._onMicStateChanged(line === "MIC_ACTIVE", false);
+      return;
+    }
+
+    if (!this._pidScopedCapability) return;
     this._parsePidScopedListenerLine(line);
+  }
+
+  _scheduleListenerRespawn() {
+    this._clearRespawnTimer();
+    const delayMs = Math.min(
+      LISTENER_RESPAWN_BASE_MS * 2 ** this._respawnAttempts,
+      LISTENER_RESPAWN_MAX_MS
+    );
+    this._respawnAttempts++;
+    debugLogger.info("Retrying the macOS microphone listener", { delayMs }, "meeting");
+    this._respawnTimer = setTimeout(() => {
+      this._respawnTimer = null;
+      void this._respawnListener();
+    }, delayMs);
+  }
+
+  async _respawnListener() {
+    if (!this._running || this._listenerProcess) return;
+    const generation = this._startGeneration;
+    const started = await this._tryEventDriven(generation);
+    if (this._isStale(generation)) return;
+
+    if (started) {
+      this._eventDriven = true;
+      debugLogger.info("macOS microphone listener restored", {}, "meeting");
+    } else {
+      this._scheduleListenerRespawn();
+    }
+  }
+
+  _clearRespawnTimer() {
+    if (this._respawnTimer) {
+      clearTimeout(this._respawnTimer);
+      this._respawnTimer = null;
+    }
   }
 
   _tryEventDrivenWin32(generation) {
@@ -451,14 +592,16 @@ class AudioActivityDetector extends EventEmitter {
     }
   }
 
+  // Only meeting evidence drives the prompt, as in the Linux reconcile: a
+  // capture from an ignored app holds the mic for auto-end but never prompts.
   _parsePidScopedListenerLine(line) {
     const startMatch = line.match(/^MIC_START\s+(\d+)$/);
     if (startMatch) {
       const pid = parseInt(startMatch[1], 10);
       if (this._isExcludedProcessId(pid)) return;
       this._activeMicPids.add(pid);
-      const externalMicActive = this._updateExternalMicState();
-      this._onMicStateChanged(externalMicActive);
+      this._updateExternalMicState();
+      this._onMicStateChanged(this._externalCapturePids.size > 0);
       return;
     }
 
@@ -467,8 +610,8 @@ class AudioActivityDetector extends EventEmitter {
       const pid = parseInt(stopMatch[1], 10);
       if (this._isExcludedProcessId(pid)) return;
       this._activeMicPids.delete(pid);
-      const externalMicActive = this._updateExternalMicState();
-      this._onMicStateChanged(externalMicActive);
+      this._updateExternalMicState();
+      this._onMicStateChanged(this._externalCapturePids.size > 0);
       return;
     }
   }
@@ -561,27 +704,20 @@ class AudioActivityDetector extends EventEmitter {
       const sourceOutputs = JSON.parse(stdout);
       if (!Array.isArray(sourceOutputs)) throw new Error("pactl returned a non-array response");
 
-      const activeMicPids = new Set();
-      for (const sourceOutput of sourceOutputs) {
-        // Audio-server plumbing (module-echo-cancel, loopbacks) legitimately
-        // lacks application.process.id — client streams always carry it. Skip
-        // such streams instead of surrendering PID reliability, or systems
-        // with these modules loaded could never arm auto-end.
-        const processId = Number(sourceOutput?.properties?.["application.process.id"]);
-        if (!Number.isInteger(processId) || processId <= 0) continue;
-        activeMicPids.add(processId);
-      }
-
-      this._activeMicPids = activeMicPids;
+      const { capturePids, nonMeetingCapturePids } = classifyLinuxCapturePids(sourceOutputs);
+      this._activeMicPids = capturePids;
+      this._nonMeetingCapturePids = nonMeetingCapturePids;
       // Raw total, matching the subscribe-event counter: it is the only signal
       // left if a later reconcile cannot parse pactl's JSON.
       this._activeSources = sourceOutputs.length;
       this._setPidScopedCapability(true);
       // A live listener makes the snapshot reliable unless the excluded-pid
-      // provider itself failed. It is external and can, so keep the raw total as
-      // the fallback signal rather than reporting a silent mic.
+      // provider itself failed. It is external and can, so fall back to any
+      // meeting stream rather than reporting a silent mic.
       this._onMicStateChanged(
-        this._externalMicReliable ? this._externalMicActive : this._activeSources > 0
+        this._externalMicReliable
+          ? this._externalCapturePids.size > 0
+          : sourceOutputs.some(isLinuxMeetingPromptSourceOutput)
       );
     } catch (err) {
       if (this._isStale(generation) || request !== this._linuxOwnershipRequest) return;
@@ -631,21 +767,80 @@ class AudioActivityDetector extends EventEmitter {
         { error: err.message },
         "meeting"
       );
-      return false;
+      return;
     }
 
     const externalPids = [...this._activeMicPids].filter(
       (processId) => !excludedProcessIds.has(processId)
     );
-    this._externalCapturePids = new Set(externalPids);
+    this._lookUpCaptureApps(externalPids);
+    // Only meeting evidence arms and re-arms the prompt; auto-end still counts
+    // every capture but a peak meter as holding the mic.
+    this._externalCapturePids = new Set(
+      externalPids.filter(
+        (processId) =>
+          !this._nonMeetingCapturePids.has(processId) && !this._isIgnoredCapture(processId)
+      )
+    );
     const externalMicActive = externalPids.length > 0;
     if (!this._pidScopedCapability || !this._isOwnershipSnapshotLive()) {
       this._setExternalMicSnapshot(false, false, emitChange);
-      return externalMicActive;
+      return;
     }
 
     this._setExternalMicSnapshot(true, externalMicActive, emitChange);
-    return externalMicActive;
+  }
+
+  _isIgnoredCapture(processId) {
+    return this._ignoredAppIds.has(this._captureApps.get(processId)?.id);
+  }
+
+  // A pid counts as meeting evidence until its app is known. The prompt waits a
+  // bounded while for a pending lookup, so only a stuck or failed one costs a
+  // prompt for an ignored app, never a missed meeting.
+  _lookUpCaptureApps(externalPids) {
+    if (!this._resolveCaptureApps) return;
+    for (const processId of this._captureApps.keys()) {
+      if (!externalPids.includes(processId)) this._captureApps.delete(processId);
+    }
+    const pending = externalPids.filter((processId) => !this._captureApps.has(processId));
+    if (!pending.length || this._resolvingCaptureApps || !this._running) return;
+    this._resolvingCaptureApps = true;
+    this._resolveCaptureApps(pending)
+      .catch((err) => {
+        debugLogger.debug("Failed to name microphone apps", { error: err.message }, "meeting");
+        return new Map();
+      })
+      .then((apps) => {
+        this._resolvingCaptureApps = false;
+        for (const processId of pending) {
+          if (this._activeMicPids.has(processId)) {
+            this._captureApps.set(processId, apps.get(processId) ?? null);
+          }
+        }
+        this._reevaluateCaptureApps();
+      });
+  }
+
+  // A lookup or an ignore-list change can turn the only capture into a
+  // non-meeting one, or back, and no listener edge announces that.
+  _reevaluateCaptureApps() {
+    const hadEvidence = this._externalCapturePids.size > 0;
+    this._updateExternalMicState();
+    const hasEvidence = this._externalCapturePids.size > 0;
+    if (hadEvidence !== hasEvidence && this._listenerProcess) this._onMicStateChanged(hasEvidence);
+  }
+
+  // Names the prompt's apps only when it knows every one, or the card could
+  // offer to ignore one app while another capture keeps the prompt alive.
+  _promptApps() {
+    const apps = new Map();
+    for (const processId of this._externalCapturePids) {
+      const app = this._captureApps.get(processId);
+      if (!app) return [];
+      apps.set(app.id, app);
+    }
+    return [...apps.values()];
   }
 
   _setExternalMicSnapshot(reliable, externalMicActive, emitChange) {
@@ -670,16 +865,30 @@ class AudioActivityDetector extends EventEmitter {
   // The listeners are edge-triggered: they announce transitions, never steady
   // state. A gate may swallow the only edge a call will ever produce, so the
   // state is recorded unconditionally and re-evaluated when gates lift.
-  _onMicStateChanged(active) {
+  _onMicStateChanged(active, attributed = true) {
     if (!this._running) return;
     this._lastKnownMicState = active;
+    this._lastKnownMicAttributed = attributed;
     this._rearmPromptForSourceChange(active);
+    // Before the gates, or the timer could clear the prompt of a call that came back
+    // behind one. Device activity with no meeting app behind it is not that call.
+    if (active && this._isUnattributedActivityCorroborated()) this._clearResetTimer();
     this._evaluateMicState(active);
   }
 
   _reevaluateAfterGate() {
-    if (this._running && this._eventDriven && this._lastKnownMicState) {
+    if (!this._running || !this._eventDriven) return;
+    if (this._lastKnownMicState) {
       this._evaluateMicState(true);
+    } else if (
+      // The call may have ended behind the gate, which drops that inactive edge,
+      // so nothing else would let the next call prompt.
+      this.hasPrompted &&
+      !this._resetTimer &&
+      !this._userRecording &&
+      !this._micWarmHold
+    ) {
+      this._startResetTimer();
     }
   }
 
@@ -701,6 +910,10 @@ class AudioActivityDetector extends EventEmitter {
       clearTimeout(this._cooldownReevalTimer);
       this._cooldownReevalTimer = null;
     }
+  }
+
+  _isUnattributedActivityCorroborated() {
+    return this._lastKnownMicAttributed || this._isMeetingAppRunning();
   }
 
   _evaluateMicState(active) {
@@ -726,6 +939,10 @@ class AudioActivityDetector extends EventEmitter {
       }
       return;
     }
+    if (active && !this._isUnattributedActivityCorroborated()) {
+      debugLogger.debug("Unattributed mic activity without a meeting app, waiting", {}, "meeting");
+      return;
+    }
 
     debugLogger.debug(
       "Mic state changed (event-driven)",
@@ -742,21 +959,10 @@ class AudioActivityDetector extends EventEmitter {
       if (!this.audioActiveStart) this.audioActiveStart = Date.now();
 
       if (!this._sustainedTimer) {
-        this._sustainedTimer = setTimeout(() => {
-          this._sustainedTimer = null;
-          if (this._userRecording || this._micWarmHold || this.hasPrompted) return;
-          if (this.lastDismissedAt && Date.now() - this.lastDismissedAt < COOLDOWN_MS) return;
-
-          this._markPrompted();
-          const now = Date.now();
-          const durationMs = now - this.audioActiveStart;
-          debugLogger.info(
-            "Sustained audio activity detected (event-driven)",
-            { durationMs },
-            "meeting"
-          );
-          this.emit("sustained-audio-detected", { durationMs, detectedAt: now });
-        }, SUSTAINED_EVENT_DRIVEN_MS);
+        this._scheduleSustainedPrompt(
+          SUSTAINED_EVENT_DRIVEN_MS,
+          Date.now() + SUSTAINED_EVENT_DRIVEN_MS + APP_LOOKUP_GRACE_MS
+        );
       }
     } else {
       this._clearSustainedTimer();
@@ -765,20 +971,73 @@ class AudioActivityDetector extends EventEmitter {
     }
   }
 
+  _scheduleSustainedPrompt(delayMs, appLookupDeadline) {
+    this._sustainedTimer = setTimeout(() => {
+      this._sustainedTimer = null;
+      if (this._userRecording || this._micWarmHold || this.hasPrompted) return;
+      if (this.lastDismissedAt && Date.now() - this.lastDismissedAt < COOLDOWN_MS) return;
+      if (!this._isUnattributedActivityCorroborated()) return;
+      // A capture whose app is still being looked up may be an ignored one: a
+      // lookup that names it clears this timer, and the deadline bounds the
+      // wait so a stuck lookup still prompts.
+      if (this._hasUnnamedEvidence() && Date.now() < appLookupDeadline) {
+        this._scheduleSustainedPrompt(APP_LOOKUP_RECHECK_MS, appLookupDeadline);
+        return;
+      }
+
+      this._markPrompted();
+      const now = Date.now();
+      const durationMs = now - this.audioActiveStart;
+      const attributed = this._lastKnownMicAttributed;
+      const apps = this._promptApps();
+      debugLogger.info(
+        "Sustained audio activity detected (event-driven)",
+        { durationMs, attributed, apps: apps.map((app) => app.name) },
+        "meeting"
+      );
+      this.emit("sustained-audio-detected", { durationMs, detectedAt: now, attributed, apps });
+    }, delayMs);
+  }
+
+  _hasUnnamedEvidence() {
+    if (!this._resolveCaptureApps) return false;
+    return [...this._externalCapturePids].some((processId) => !this._captureApps.has(processId));
+  }
+
   // ---------------------------------------------------------------------------
   // Polling fallback
   // ---------------------------------------------------------------------------
 
   _startPolling() {
+    if (process.platform === "darwin") {
+      this._clearSustainedTimer();
+      this.audioActiveStart = null;
+      this._lastKnownMicState = false;
+      debugLogger.info(
+        "macOS microphone listener unavailable; automatic audio prompts paused",
+        {},
+        "meeting"
+      );
+      return;
+    }
+
     this._check();
     this.checkInterval = setInterval(() => this._check(), CHECK_INTERVAL_MS);
+    debugLogger.info(
+      "Audio activity detector started (polling)",
+      { intervalMs: CHECK_INTERVAL_MS, threshold: SUSTAINED_THRESHOLD_CHECKS },
+      "meeting"
+    );
   }
 
   async _check() {
     if (this._checking) return;
     if (this.lastDismissedAt && Date.now() - this.lastDismissedAt < COOLDOWN_MS) return;
-    if (this._userRecording) return;
-    if (this._micWarmHold) return;
+    if (this._userRecording || this._micWarmHold) {
+      // Checks can't see the call behind a gate. The next inactive one restarts the timer.
+      this._clearResetTimer();
+      return;
+    }
 
     this._checking = true;
     try {
@@ -799,12 +1058,22 @@ class AudioActivityDetector extends EventEmitter {
           this._markPrompted();
           const now = Date.now();
           const durationMs = now - this.audioActiveStart;
+          const apps = this._promptApps();
           debugLogger.info(
             "Sustained audio activity detected",
-            { consecutiveChecks: this.consecutiveChecks, durationMs },
+            {
+              consecutiveChecks: this.consecutiveChecks,
+              durationMs,
+              apps: apps.map((app) => app.name),
+            },
             "meeting"
           );
-          this.emit("sustained-audio-detected", { durationMs, detectedAt: now });
+          this.emit("sustained-audio-detected", {
+            durationMs,
+            detectedAt: now,
+            attributed: true,
+            apps,
+          });
         }
       } else {
         if (this.consecutiveChecks > 0) {
@@ -816,7 +1085,8 @@ class AudioActivityDetector extends EventEmitter {
         }
         this.consecutiveChecks = 0;
         this.audioActiveStart = null;
-        if (this.hasPrompted) this._startResetTimer();
+        // Every inactive check lands here, so restarting would keep the timer from ever firing.
+        if (this.hasPrompted && !this._resetTimer) this._startResetTimer();
       }
     } finally {
       this._checking = false;
@@ -825,26 +1095,12 @@ class AudioActivityDetector extends EventEmitter {
 
   async _isMicActive() {
     switch (process.platform) {
-      case "darwin":
-        return this._checkDarwin();
       case "win32":
         return this._checkWin32();
       case "linux":
         return this._checkLinux();
       default:
         return false;
-    }
-  }
-
-  async _checkDarwin() {
-    try {
-      const { stdout } = await execAsync(
-        "ioreg -l -w 0 | grep '\"IOAudioEngineState\" = 1'",
-        EXEC_OPTS
-      );
-      return stdout.trim().length > 0;
-    } catch {
-      return false;
     }
   }
 
@@ -868,21 +1124,26 @@ class AudioActivityDetector extends EventEmitter {
       const sourceOutputs = JSON.parse(stdout);
       if (!Array.isArray(sourceOutputs)) throw new Error("pactl returned a non-array response");
 
-      const capturePids = sourceOutputs
-        .map((sourceOutput) => Number(sourceOutput?.properties?.["application.process.id"]))
-        .filter((processId) => Number.isInteger(processId) && processId > 0);
+      const { capturePids, nonMeetingCapturePids, attributed } =
+        classifyLinuxCapturePids(sourceOutputs);
       // A stream without application.process.id carries no ownership
       // information. When nothing in a non-empty listing is attributable, the
       // unfiltered listings below still answer "is anything capturing" — far
       // better than reporting silence and never detecting a meeting.
-      if (sourceOutputs.length > 0 && capturePids.length === 0) {
+      if (sourceOutputs.length > 0 && !attributed) {
         throw new Error("no source-output reported an application.process.id");
       }
 
       const excludedProcessIds = this._getExcludedProcessIdSet();
-      this._activeMicPids = new Set(capturePids);
+      this._activeMicPids = capturePids;
+      this._nonMeetingCapturePids = nonMeetingCapturePids;
       this._setPidScopedCapability(true);
-      return capturePids.some((processId) => !excludedProcessIds.has(processId));
+      return [...capturePids].some(
+        (processId) =>
+          !excludedProcessIds.has(processId) &&
+          !nonMeetingCapturePids.has(processId) &&
+          !this._isIgnoredCapture(processId)
+      );
     } catch (err) {
       this._setPidScopedCapability(false);
       debugLogger.debug(

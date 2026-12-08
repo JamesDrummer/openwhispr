@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, KeyRound, Loader2 } from "lucide-react";
+import { AlertCircle, KeyRound, Loader2 } from "../icons";
 import {
   changePassword,
   hasCredentialAccount,
@@ -33,10 +33,16 @@ const AUTH_ERROR_KEYS: Record<string, string> = {
 
 interface ProfileSectionProps {
   name: string;
+  /** No validated session (offline): show the profile without offering changes. */
+  readOnly?: boolean;
   onSessionRefresh: () => void;
 }
 
-export default function ProfileSection({ name, onSessionRefresh }: ProfileSectionProps) {
+export default function ProfileSection({
+  name,
+  readOnly = false,
+  onSessionRefresh,
+}: ProfileSectionProps) {
   const { t } = useTranslation();
   const { toast } = useToast();
 
@@ -99,15 +105,20 @@ export default function ProfileSection({ name, onSessionRefresh }: ProfileSectio
           <SettingsRow label={t("settingsPage.account.profile.name.label")}>
             <div className="flex gap-2">
               <Input
+                dir="auto"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder={t("settingsPage.account.profile.name.placeholder")}
                 aria-label={t("settingsPage.account.profile.name.label")}
                 maxLength={MAX_NAME_LENGTH}
-                disabled={savingName}
+                disabled={savingName || readOnly}
                 className="h-8 w-56 text-xs"
               />
-              <Button size="sm" onClick={handleSaveName} disabled={!nameDirty || savingName}>
+              <Button
+                size="sm"
+                onClick={handleSaveName}
+                disabled={!nameDirty || savingName || readOnly}
+              >
                 {savingName
                   ? t("settingsPage.account.profile.name.saving")
                   : t("settingsPage.account.profile.name.save")}
@@ -122,8 +133,13 @@ export default function ProfileSection({ name, onSessionRefresh }: ProfileSectio
               label={t("settingsPage.account.profile.password.label")}
               description={t("settingsPage.account.profile.password.description")}
             >
-              <Button variant="outline" size="sm" onClick={() => setPasswordOpen(true)}>
-                <KeyRound className="mr-1.5 h-3.5 w-3.5" />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setPasswordOpen(true)}
+                disabled={readOnly}
+              >
+                <KeyRound className="me-1.5 h-3.5 w-3.5" />
                 {t("settingsPage.account.profile.password.change")}
               </Button>
             </SettingsRow>
@@ -133,6 +149,7 @@ export default function ProfileSection({ name, onSessionRefresh }: ProfileSectio
 
       <ChangePasswordDialog
         open={passwordOpen}
+        readOnly={readOnly}
         onOpenChange={setPasswordOpen}
         describeError={describeError}
       />
@@ -142,11 +159,17 @@ export default function ProfileSection({ name, onSessionRefresh }: ProfileSectio
 
 interface ChangePasswordDialogProps {
   open: boolean;
+  readOnly: boolean;
   onOpenChange: (open: boolean) => void;
   describeError: (error: AuthActionError) => string;
 }
 
-function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePasswordDialogProps) {
+function ChangePasswordDialog({
+  open,
+  readOnly,
+  onOpenChange,
+  describeError,
+}: ChangePasswordDialogProps) {
   const { t } = useTranslation();
   const { toast } = useToast();
   const [currentPassword, setCurrentPassword] = useState("");
@@ -188,6 +211,7 @@ function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePassw
     currentPassword.length > 0 &&
     newPassword.length >= MIN_PASSWORD_LENGTH &&
     newPassword === confirmPassword &&
+    !readOnly &&
     !submitting;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -227,11 +251,12 @@ function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePassw
                 {t("settingsPage.account.profile.password.currentLabel")}
               </Label>
               <Input
+                dir="ltr"
                 id="profile-current-password"
                 type="password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                disabled={submitting}
+                disabled={submitting || readOnly}
                 autoComplete="current-password"
                 autoFocus
               />
@@ -241,12 +266,13 @@ function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePassw
                 {t("settingsPage.account.profile.password.newLabel")}
               </Label>
               <Input
+                dir="ltr"
                 id="profile-new-password"
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 minLength={MIN_PASSWORD_LENGTH}
-                disabled={submitting}
+                disabled={submitting || readOnly}
                 autoComplete="new-password"
               />
               {tooShort && (
@@ -260,11 +286,12 @@ function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePassw
                 {t("settingsPage.account.profile.password.confirmLabel")}
               </Label>
               <Input
+                dir="ltr"
                 id="profile-confirm-password"
                 type="password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                disabled={submitting}
+                disabled={submitting || readOnly}
                 autoComplete="new-password"
               />
               {mismatch && (
@@ -278,7 +305,7 @@ function ChangePasswordDialog({ open, onOpenChange, describeError }: ChangePassw
                 type="checkbox"
                 checked={revokeOtherSessions}
                 onChange={(e) => setRevokeOtherSessions(e.target.checked)}
-                disabled={submitting}
+                disabled={submitting || readOnly}
                 className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
               />
               <span className="text-xs text-foreground">

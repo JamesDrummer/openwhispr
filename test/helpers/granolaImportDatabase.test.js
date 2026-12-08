@@ -24,6 +24,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
 process.env.NODE_ENV = "test";
 
 const DatabaseManager = require("../../src/helpers/database.js");
+const loadGranolaImport = () => import("../../src/helpers/granolaImport.js");
 
 function isNativeBindingUnavailable(error) {
   const message = String(error?.message || error);
@@ -108,6 +109,52 @@ test("importNotes is idempotent across re-runs", (t) => {
   db.db.close();
 });
 
+test("a released Granola fallback id remains idempotent after the parser upgrade", async (t) => {
+  const db = createDb(t);
+  if (!db) return;
+  const { parseGranolaCsv } = await loadGranolaImport();
+  const csv = 'title,summary,created_at\nSync,"Some notes",2026-07-15T14:30:00Z';
+  const legacyRow = {
+    clientNoteId: "d9182b86-aa74-4c1a-8dbe-5060160ef305",
+    sourceFile: "granola:0852623745d4c283",
+    title: "Sync",
+    content: "Some notes",
+    transcript: null,
+    participants: null,
+    createdAt: "2026-07-15 14:30:00",
+  };
+  db.importNotes([legacyRow]);
+
+  const result = db.importNotes(parseGranolaCsv(csv).notes);
+
+  assert.equal(result.imported, 0);
+  assert.equal(result.skipped, 1);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS count FROM notes").get().count, 1);
+  db.db.close();
+});
+
+test("parsed Granola fallback collisions persist distinctly and remain idempotent", async (t) => {
+  const db = createDb(t);
+  if (!db) return;
+  const { parseGranolaCsv } = await loadGranolaImport();
+  const csv = [
+    "title,summary,created_at,transcript",
+    'Sync,"Same summary",2026-07-15T14:30:00Z,"Alice: First meeting"',
+    'Sync,"Same summary",2026-07-15T14:30:00Z,"Bob: Second meeting"',
+    'Sync,"Same summary",2026-07-15T14:30:00Z,"Carol: Third meeting"',
+  ].join("\n");
+
+  const firstImport = db.importNotes(parseGranolaCsv(csv).notes);
+  const secondImport = db.importNotes(parseGranolaCsv(csv).notes);
+
+  assert.equal(firstImport.imported, 3);
+  assert.equal(firstImport.skipped, 0);
+  assert.equal(secondImport.imported, 0);
+  assert.equal(secondImport.skipped, 3);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS count FROM notes").get().count, 3);
+  db.db.close();
+});
+
 test("importNotes handles a mixed batch of new and duplicate rows", (t) => {
   const db = createDb(t);
   if (!db) return;
@@ -142,13 +189,45 @@ test("importNotes reuses an existing Imported folder", (t) => {
   db.db.close();
 });
 
-test("getExistingClientNoteIds reports only ids already in the table", (t) => {
+test("getImportedClientNoteIds reports only rows already in the table", (t) => {
   const db = createDb(t);
   if (!db) return;
 
   const rowA = granolaRow("a");
   db.importNotes([rowA]);
-  const existing = db.getExistingClientNoteIds([rowA.clientNoteId, granolaRow("b").clientNoteId]);
+  const existing = db.getImportedClientNoteIds([rowA, granolaRow("b")]);
   assert.deepEqual(existing, [rowA.clientNoteId]);
+  db.db.close();
+});
+
+test("a re-import skips a note that moved into a teamspace while retaining its client id", (t) => {
+  const db = createDb(t);
+  if (!db) return;
+
+  db.setActiveAccountId("account-1");
+  db.setActiveWorkspaceScope({
+    activeWorkspaceId: "workspace-1",
+    defaultWorkspaceId: "workspace-1",
+  });
+  db.bindDefaultPrivateSpace("workspace-1");
+  const row = granolaRow("a");
+  const first = db.importNotes([row]);
+  const noteId = first.noteIds[0];
+  const teamId = db.db
+    .prepare(
+      "INSERT INTO spaces (client_space_id, kind, name, sort_order, workspace_id) VALUES ('team-1', 'team', 'Design', 9, 'workspace-1')"
+    )
+    .run().lastInsertRowid;
+  db.db
+    .prepare("INSERT INTO space_accounts (space_id, account_id) VALUES (?, 'account-1')")
+    .run(teamId);
+  assert.ok(db.updateNote(noteId, { space_id: teamId, folder_id: null }).success);
+  assert.equal(db.getNote(noteId).client_note_id, row.clientNoteId);
+
+  assert.deepEqual(db.getImportedClientNoteIds([row]), [row.clientNoteId]);
+  const rerun = db.importNotes([row]);
+  assert.equal(rerun.imported, 0);
+  assert.equal(rerun.skipped, 1);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM notes").get().n, 1);
   db.db.close();
 });

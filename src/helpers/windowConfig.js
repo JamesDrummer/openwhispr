@@ -125,13 +125,26 @@ function fitDictationErrorWindowToWorkArea(requestedSize, workArea) {
   };
 }
 
+// The pill docks 12px from the window's bottom corner (voice-pill-position
+// classes); the remaining area is click-through headroom so the hover
+// tooltip and the Signal glow's halo render without clipping at the window
+// bounds. Sized with dictation-panel.css's dock insets — change together.
+// The box fits the compact pill + gap + hover cancel (156px) inside its 184px
+// usable width, so the cancel control never clips. Those three numbers are
+// VOICE_PILL_FOOTPRINT.recording and VOICE_PILL_CANCEL in
+// src/helpers/voicePillPresentation.js — the renderer-side half of this
+// contract, and the only place they are defined.
+const PILL_WINDOW_SIZE = { width: 208, height: 120 };
+
 const WINDOW_SIZES = {
-  // The pill docks 12px from the window's bottom corner (voice-pill-position
-  // classes); the remaining area is click-through headroom so the hover
-  // tooltip and the Signal glow's halo render without clipping at the window
-  // bounds. Sized with dictation-panel.css's dock insets — change together.
-  BASE: { width: 176, height: 120 },
-  RECORDING: { width: 208, height: 120 },
+  // BASE and RECORDING are deliberately the same box. Resizing a transparent
+  // always-on-top window paints one compositor frame of the stale texture
+  // inside the new bounds before the renderer catches up — no resize mask can
+  // cover it — so recording edges must never call setBounds. The keys stay
+  // distinct for the size ladder's ranking; identical bounds make the native
+  // resize a no-op.
+  BASE: PILL_WINDOW_SIZE,
+  RECORDING: PILL_WINDOW_SIZE,
   DICTATION_ERROR: { width: DICTATION_ERROR_WINDOW_LIMITS.width, height: 112 },
   DICTATION_ERROR_WITH_TRANSCRIPT: {
     width: DICTATION_ERROR_WINDOW_LIMITS.width,
@@ -140,7 +153,6 @@ const WINDOW_SIZES = {
   WITH_MENU: { width: 240, height: 280 },
   WITH_TOAST: { width: 400, height: 500 },
   EXPANDED: { width: 400, height: 500 },
-  ASSISTANT: ASSISTANT_WINDOW_SIZE,
 };
 
 /**
@@ -191,12 +203,43 @@ const MAIN_WINDOW_CONFIG = {
   type: OVERLAY_WINDOW_TYPES.main,
 };
 
+// The assistant's own window: a pill, a composer above it, or a modal, sized to
+// whichever is shown (agentWindowPlacement.js). Web security stays on: it renders
+// model and tool output. Its focusability is per platform (agentWindowManager.js).
+const AGENT_WINDOW_CONFIG = {
+  title: "Assistant",
+  webPreferences: {
+    preload: path.join(__dirname, "..", "..", "preload.js"),
+    nodeIntegration: false,
+    contextIsolation: true,
+    sandbox: true,
+    // Streaming and the waveform must not stall while another app is in front.
+    backgroundThrottling: false,
+  },
+  frame: false,
+  alwaysOnTop: true,
+  resizable: false,
+  transparent: true,
+  show: false,
+  skipTaskbar: true,
+  visibleOnAllWorkspaces: process.platform !== "win32",
+  fullscreenable: false,
+  hasShadow: false,
+  acceptFirstMouse: true,
+  type: OVERLAY_WINDOW_TYPES.main,
+};
+
 // The expanded flow deliberately uses a denser frame than the main control
 // panel. Its typography, cards and spacing are sized for this 1000x740 canvas;
 // clampedBounds still handles displays whose work area is smaller.
 const ONBOARDING_WINDOW_SIZES = {
   COMPACT: { width: 480, height: 624 },
   EXPANDED: { width: 1000, height: 740 },
+  // The local setup step is the one expanded step taller than 740: its heading,
+  // three 96px rows, button, foot line and the footer navigation come to about
+  // 834px in English. 880 fits that with room to spare, and fits the
+  // translations whose title wraps to a second line.
+  LOCAL_SETUP: { width: 1000, height: 880 },
 };
 
 // Control panel window configuration
@@ -251,8 +294,8 @@ const CONTROL_PANEL_CONFIG = {
 };
 
 const NOTIFICATION_WINDOW_CONFIG = {
-  width: 392,
-  height: 92,
+  width: 416,
+  height: 84,
   frame: false,
   transparent: true,
   alwaysOnTop: true,
@@ -272,18 +315,16 @@ const NOTIFICATION_WINDOW_CONFIG = {
   type: OVERLAY_WINDOW_TYPES.notification,
 };
 
-const AUTO_END_NOTIFICATION_WINDOW_SIZE = {
-  width: 480,
-  height: 128,
-};
-
-function getMeetingNotificationWindowSize(promptData) {
-  if (promptData?.kind === "auto-end") {
-    return AUTO_END_NOTIFICATION_WINDOW_SIZE;
-  }
+function fitMeetingNotificationWindow(contentHeight, workArea) {
+  const width = Math.max(1, Math.min(NOTIFICATION_WINDOW_CONFIG.width, workArea.width));
+  const height = Math.max(1, Math.min(Math.ceil(contentHeight), 512, workArea.height));
+  const marginX = Math.min(16, Math.max(0, workArea.width - width));
+  const marginY = Math.min(16, Math.max(0, workArea.height - height));
   return {
-    width: NOTIFICATION_WINDOW_CONFIG.width,
-    height: NOTIFICATION_WINDOW_CONFIG.height,
+    x: workArea.x + workArea.width - width - marginX,
+    y: workArea.y + marginY,
+    width,
+    height,
   };
 }
 
@@ -327,34 +368,37 @@ class WindowPositionUtil {
     };
   }
 
-  static getNotificationPosition(display, customSize = null) {
-    const { width, height } = customSize || NOTIFICATION_WINDOW_CONFIG;
-    const MARGIN = 16;
-    const workArea = display.workArea || display.bounds;
-    // Same negative-origin trap as getMainWindowPosition: clamp to the display,
-    // not to zero, or a monitor above the primary one puts the prompt nowhere.
-    const bounds = {
-      x: workArea.x + workArea.width - width - MARGIN,
-      y: workArea.y + MARGIN,
-      width,
-      height,
-    };
-    return { ...WindowPositionUtil.clampToWorkArea(bounds, display), width, height };
+  static getNotificationPosition(display) {
+    return fitMeetingNotificationWindow(
+      NOTIFICATION_WINDOW_CONFIG.height,
+      display.workArea || display.bounds
+    );
   }
 
-  static setupAlwaysOnTop(window) {
+  // `level` only applies on macOS; Windows and Linux already use the strongest
+  // level their window managers honor.
+  static setupAlwaysOnTop(window, { level = "floating" } = {}) {
     if (process.platform === "darwin") {
       // macOS: Use panel level for proper floating behavior
       // This ensures the window stays on top across spaces and fullscreen apps
-      window.setAlwaysOnTop(true, "floating", 1);
-      window.setVisibleOnAllWorkspaces(true, {
-        visibleOnFullScreen: true,
-        skipTransformProcessType: true, // Keep Dock/Command-Tab behaviour
-      });
-      window.setFullScreenable(false);
+      window.setAlwaysOnTop(true, level, 1);
+      // Re-applying the collection behavior when nothing drifted makes the
+      // window server momentarily pull the window out of the active Space,
+      // which blinks the entire visible window. Enforce calls land on hot
+      // paths (window show, resize), so Spaces membership
+      // is only touched when it was actually lost.
+      if (!window.isVisibleOnAllWorkspaces()) {
+        window.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true, // Keep Dock/Command-Tab behaviour
+        });
+      }
+      if (window.isFullScreenable()) {
+        window.setFullScreenable(false);
+      }
 
       if (window.isVisible()) {
-        window.setAlwaysOnTop(true, "floating", 1);
+        window.setAlwaysOnTop(true, level, 1);
       }
     } else if (process.platform === "win32") {
       window.setAlwaysOnTop(true, "pop-up-menu");
@@ -368,6 +412,8 @@ class WindowPositionUtil {
 }
 
 module.exports = {
+  fitMeetingNotificationWindow,
+  AGENT_WINDOW_CONFIG,
   MAIN_WINDOW_CONFIG,
   CONTROL_PANEL_CONFIG,
   ONBOARDING_WINDOW_SIZES,
@@ -378,8 +424,6 @@ module.exports = {
   fitDictationErrorContentWindowToWorkArea,
   fitDictationErrorWindowToWorkArea,
   resolveHorizontalWindowDirection,
-  AUTO_END_NOTIFICATION_WINDOW_SIZE,
-  getMeetingNotificationWindowSize,
   WINDOW_SIZES,
   WindowPositionUtil,
   resolveOverlayWindowType,

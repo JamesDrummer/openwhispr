@@ -57,7 +57,7 @@ function getPreferredCacheRoot(homeCache, cacheNamespace) {
   return homeCache;
 }
 
-// Only these subdirs resolve through getCacheRoot(). qdrant-data,
+// Only these subdirs move from the home cache to getCacheRoot(). qdrant-data,
 // embedding-models, and yt-dlp are read from the home cache directly by their
 // managers (and tolerate non-ASCII paths), so they must stay put.
 const RELOCATED_SUBDIRS = ["whisper-models", "parakeet-models", "diarization-models", "models"];
@@ -143,9 +143,28 @@ function getModelsDirForService(service) {
   return path.join(getCacheRoot(), `${service}-models`);
 }
 
+// Only missing paths mean the model was removed. Permission and I/O failures
+// must reach callers that can retry checking storage.
+function isModelFileReadable(filePath) {
+  try {
+    // A Windows ACL can permit reading attributes while denying file data.
+    // Nonblocking open also avoids waiting on a pipe at a model-file path.
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      return fs.fstatSync(fd).isFile();
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
 module.exports = {
   getCacheNamespace,
   getCacheRoot,
   getModelsDirForService,
+  isModelFileReadable,
   pathHasProblematicChars,
 };

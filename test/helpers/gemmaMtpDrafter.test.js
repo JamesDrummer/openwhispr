@@ -6,7 +6,6 @@ const os = require("node:os");
 const path = require("node:path");
 
 const modelManagerModulePath = require.resolve("../../src/helpers/modelManagerBridge.js");
-const modelDirUtilsModulePath = require.resolve("../../src/helpers/modelDirUtils.js");
 const originalLoad = Module._load;
 let electronHome = os.tmpdir();
 
@@ -15,7 +14,6 @@ const NON_QAT_ID = "gemma-4-e2b-it-q4_k_m";
 
 function loadModelManager() {
   delete require.cache[modelManagerModulePath];
-  delete require.cache[modelDirUtilsModulePath];
 
   Module._load = function loadWithMocks(request) {
     if (request === "electron") {
@@ -32,12 +30,12 @@ function loadModelManager() {
   };
 
   try {
-    // modelManagerBridge requires modelDirUtils lazily (inside getModelsDir),
-    // after this mock is uninstalled — load it now so its electron binding is
-    // the stub and modelsDir resolves inside the per-test temp home instead of
-    // the real ~/.cache/openwhispr (where deleteModel would touch real files).
-    require("../../src/helpers/modelDirUtils.js");
-    return require("../../src/helpers/modelManagerBridge.js").default;
+    const modelManager = require("../../src/helpers/modelManagerBridge.js").default;
+    // Pin modelsDir to the temp home. getCacheRoot() prefers OPENWHISPR_CACHE_ROOT,
+    // XDG_CACHE_HOME (linux) and USERPROFILE (win32) over the stubbed home, and
+    // migrates model folders when they differ, so it must not run here (#3244).
+    modelManager.getModelsDir = () => path.join(electronHome, ".cache", "openwhispr", "models");
+    return modelManager;
   } finally {
     Module._load = originalLoad;
   }
@@ -123,6 +121,9 @@ test("deleteModel removes the drafter alongside the main file, ignoring a missin
   });
 });
 
+// Context size is the third restart trigger; it is covered in
+// test/helpers/llamaServerContext.test.js. Every start() here passes the same
+// (default) context, so this file isolates the model/drafter dimension.
 test("llama-server start restarts only when model or drafter presence changes", async () => {
   const LlamaServerManager = require("../../src/helpers/llamaServer.js");
   const manager = new LlamaServerManager();
@@ -191,32 +192,37 @@ test("llama-server serializes a different model behind an in-flight startup", as
   assert.equal(manager.modelPath, "/models/b.gguf");
 });
 
-test("llama-server pre-warm eligibility never replaces another model", () => {
+test("speculative dictation warm-up never replaces another scope's model", async () => {
   const LlamaServerManager = require("../../src/helpers/llamaServer.js");
   const manager = new LlamaServerManager();
-
-  assert.equal(manager.canPrewarm("/models/cleanup.gguf"), true);
-
+  const speculative = { prewarm: "dictation", busyWaitMs: 0 };
+  const agentPath = "/models/agent.gguf";
+  const cleanupPath = "/models/cleanup.gguf";
   manager.startupPromise = new Promise(() => {});
-  manager.startingModelPath = "/models/agent.gguf";
-  manager.startingDraftModelPath = null;
-  assert.equal(manager.canPrewarm("/models/cleanup.gguf"), false);
-  assert.equal(manager.canPrewarm("/models/agent.gguf"), true);
+  manager.startingRequest = { modelPath: agentPath, draftModelPath: null, contextSize: 4096 };
+  await assert.rejects(manager.start(cleanupPath, speculative), { code: "LOCAL_MODEL_BUSY" });
 
   manager.startupPromise = null;
-  manager.startingModelPath = null;
+  manager.startingRequest = null;
   manager.ready = true;
   manager.process = {};
-  manager.modelPath = "/models/agent.gguf";
+  manager.modelPath = agentPath;
+  manager.contextSize = 4096;
   manager.draftModelPath = null;
-  assert.equal(manager.canPrewarm("/models/cleanup.gguf"), false);
-  assert.equal(manager.canPrewarm("/models/agent.gguf"), true);
+  let renewed = 0;
+  manager.resetIdleTimer = () => renewed++;
+  await assert.rejects(manager.start(cleanupPath, speculative), { code: "LOCAL_MODEL_BUSY" });
+  assert.equal(manager.modelPath, agentPath);
+  assert.equal(renewed, 0);
+  await manager.start(agentPath, speculative);
+  assert.equal(renewed, 1);
 });
 
 test("llama-server idle timer stops the server at the configured deadline", async () => {
   const { LOCAL_LLM_IDLE_TIMEOUT_MS } = require("../../src/helpers/llamaIdlePolicy.js");
   const LlamaServerManager = require("../../src/helpers/llamaServer.js");
   const manager = new LlamaServerManager();
+  manager._requestJson = async () => null;
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;
   let scheduled;
@@ -242,8 +248,7 @@ test("llama-server idle timer stops the server at the configured deadline", asyn
     manager.resetIdleTimer();
     assert.equal(delay, LOCAL_LLM_IDLE_TIMEOUT_MS);
     assert.equal(unrefCalled, true);
-    scheduled();
-    await Promise.resolve();
+    await scheduled();
     assert.equal(stopCalls, 1);
   } finally {
     global.setTimeout = originalSetTimeout;

@@ -1,7 +1,12 @@
+import CreatorLinkField from "./CreatorLinkField";
+import { EnterpriseAudioSettings } from "./settings/EnterpriseAudioSettings";
+import { useRegistryVersion } from "../hooks/useRegistryVersion";
 import React, { useState, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { LocalOffInstalledModels } from "./settings/LocalOffInstalledModels";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { BIDI_VALUE_TOKEN, BidiInterpolatedText } from "./ui/BidiInterpolatedText";
 import { Badge } from "./ui/badge";
 import {
   RefreshCw,
@@ -18,11 +23,10 @@ import {
   Key,
   Cpu,
   Network,
+  ShieldCheck,
   Sparkles,
   AlertTriangle,
   Loader2,
-  Check,
-  Mail,
   CircleCheck,
   CircleX,
   RotateCw,
@@ -35,13 +39,16 @@ import {
   Wand2,
   Upload,
   Languages,
-} from "lucide-react";
+} from "./icons";
 import { useAuth } from "../hooks/useAuth";
-import { AUTH_URL, signOut } from "../lib/auth";
+import { resetForAccountChange as resetChatForAccountChange } from "../stores/chatTurnStore";
+import { AUTH_URL, signOut, signOutDeletedAccount } from "../lib/auth";
 import { deleteAccount } from "../lib/accountDeletionRequest";
-import { executeAccountDeletion } from "../lib/accountDeletionFlow";
-import { getValidatedAuthGeneration } from "../lib/authRequestContext";
+import { executeAccountDeletion, reloadAfterAccountDeletion } from "../lib/accountDeletionFlow";
+import { getBoundSessionGeneration, getValidatedAuthGeneration } from "../lib/authRequestContext";
+import { checkoutErrorDescriptionKey } from "../lib/billingPortalError";
 import { useBillingPortal } from "../hooks/useBillingPortal";
+import { usePersonalPlanBilling } from "../hooks/usePersonalPlanBilling";
 import MicPermissionWarning from "./ui/MicPermissionWarning";
 import MicrophoneSettings from "./ui/MicrophoneSettings";
 import PermissionCard from "./ui/PermissionCard";
@@ -62,18 +69,29 @@ import {
 import { Alert, AlertTitle, AlertDescription } from "./ui/alert";
 import { useSettings } from "../hooks/useSettings";
 import { useDialogs } from "../hooks/useDialogs";
+import { useSignOut } from "../hooks/useSignOut";
+import { useInsightsSyncOptIn } from "../hooks/useInsightsSyncOptIn";
+import { useLeaderboardParticipation } from "../hooks/useLeaderboardParticipation";
+import { clearInsightsCache } from "../lib/insightsCache";
 import { useWhisper } from "../hooks/useWhisper";
 import { usePermissions } from "../hooks/usePermissions";
 import { useSystemAudioPermission } from "../hooks/useSystemAudioPermission";
 import { useClipboard } from "../hooks/useClipboard";
 import { useUpdater } from "../hooks/useUpdater";
+import { updatePolicyMessageKey } from "../utils/updatePolicyMessage";
 
 import PromptStudio from "./ui/PromptStudio";
 import { ProviderTabs } from "./ui/ProviderTabs";
 import { HotkeyListInput } from "./ui/HotkeyListInput";
 import { useHotkeyRegistration } from "../hooks/useHotkeyRegistration";
 import { useHotkeyModeInfo } from "../hooks/useHotkeyModeInfo";
-import { useLocalStorage } from "../hooks/useLocalStorage";
+import {
+  AGENT_LLM_TABS,
+  LLM_TABS,
+  SPEECH_TABS,
+  type LlmTab,
+  type SpeechTab,
+} from "../stores/settingsNavigationStore";
 import { validateHotkeyForSlot } from "../utils/hotkeyValidation";
 import { getPlatform, getCachedPlatform } from "../utils/platform";
 import { formatHotkeyLabel } from "../utils/hotkeys";
@@ -85,19 +103,19 @@ import { ActivationModeSelector } from "./ui/ActivationModeSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import LinuxPttSetupInfo from "./ui/LinuxPttSetupInfo";
 import { Toggle } from "./ui/toggle";
+import { FourierPilotOption } from "./settings/FourierPilotOption";
 import DeveloperSection from "./DeveloperSection";
 import ChatAgentSettings from "./settings/ChatAgentSettings";
 import DictationAgentSettings from "./settings/DictationAgentSettings";
 import DictationTranslationSettings from "./settings/DictationTranslationSettings";
+import DictationCleanupSettings from "./settings/DictationCleanupSettings";
 import InferenceConfigEditor from "./settings/InferenceConfigEditor";
 import { MeetingTranscriptionPanel } from "./settings/MeetingSettings";
 import { UploadTranscriptionPanel } from "./settings/UploadSettings";
 import LanguageSelector from "./ui/LanguageSelector";
 import { Skeleton } from "./ui/skeleton";
-import { Progress } from "./ui/progress";
 import { useToast } from "./ui/useToast";
 import { useTheme } from "../hooks/useTheme";
-import { resetOnboardingProgress } from "./onboarding/flow";
 import type {
   ChineseScriptPreference,
   GpuDevice,
@@ -105,8 +123,14 @@ import type {
   InferenceMode,
 } from "../types/electron";
 import logger from "../utils/logger";
-import { SettingsRow, InferenceModeSelector } from "./ui/SettingsSection";
+import {
+  SettingsRow,
+  SettingsPanel,
+  SettingsPanelRow,
+  InferenceModeSelector,
+} from "./ui/SettingsSection";
 import type { InferenceModeOption } from "./ui/SettingsSection";
+import { TabPanel } from "./ui/TabPanel";
 import { useSettingsLayout } from "./ui/useSettingsLayout";
 import { useUsage } from "../hooks/useUsage";
 import { cn } from "./lib/utils";
@@ -120,56 +144,96 @@ import {
 } from "../stores/noteStore.js";
 import { syncService } from "../services/SyncService.js";
 import { formatBytes } from "../utils/formatBytes";
+import { discardPendingLocalSetup } from "./onboarding/pendingLocalModels";
 import {
   clearMissingLocalModelSelections,
+  selectedLocalSpeechModelIds,
+  TRANSCRIPTION_ENTERPRISE_POLICY_PROVIDER_IDS,
   TRANSCRIPTION_POLICY_PROVIDER_IDS,
   useSettingsStore,
+  type HotkeyRegistrationResult,
 } from "../stores/settingsStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { highestPlan } from "../lib/usageStore";
-import { decideProPlanCardCta } from "../lib/upsell";
 import {
   canChangeCloudBackupPreference,
   effectiveAudioRetentionDays,
   effectiveLocalHistoryEnabled,
   isAgentAllowed,
   isCloudBackupAllowed,
+  isEnterpriseTranscriptionOfferable,
   lockedLocalHistoryValue,
   maxAudioRetentionDays,
 } from "../stores/policyRules";
 import { usePolicyModeOptions, usePolicySnapshot } from "../hooks/usePolicy";
 import { usePolicyStore } from "../stores/policyStore";
+import { requestSignIn } from "../utils/requestSignIn";
 import { canManageSystemAudioInApp } from "../utils/systemAudioAccess";
-import WorkspaceSection from "./settings/WorkspaceSection";
-import { enterpriseTileCta, type EnterpriseTileCta } from "../lib/workspaceBilling";
-import WorkspaceBillingOverview from "./settings/WorkspaceBillingOverview";
-import EnterpriseCheckoutDialog from "./settings/EnterpriseCheckoutDialog";
+import WorkspaceGeneralSection from "./settings/WorkspaceGeneralSection";
+import WorkspacePeopleSection from "./settings/WorkspacePeopleSection";
+import WorkspaceTeamspacesSection from "./settings/WorkspaceTeamspacesSection";
+import WorkspaceDeveloperSection from "./settings/WorkspaceDeveloperSection";
+import HelpSection from "./settings/HelpSection";
+import type { PlansBillingRequest, SettingsSectionType } from "../lib/settingsNav";
+import {
+  resolveBillingView,
+  settleBillingRequest,
+  workspacePlanView,
+} from "../lib/plansBillingView";
+import {
+  businessDowngradeAction,
+  businessTileAction,
+  enterpriseManageAction,
+  enterpriseTileAction,
+  coveringWorkspaces,
+  entitledWorkspacePlans,
+} from "../lib/workspaceBilling";
+import { settingsWorkspace } from "../lib/workspaceSwitcher";
+import { showsCreatorLink, type PersonalAction } from "../lib/personalPlanState";
+import { PersonalPlanView } from "./settings/billing/PersonalPlanView";
+import { formatBillingDate } from "./settings/billing/billingFormat";
+import { PlansGrid, type ProCardAction } from "./settings/billing/PlansGrid";
+import {
+  billingIntervalChoice,
+  personalBusyAction,
+  personalProCardKind,
+  runBusinessTileAction,
+  runEnterpriseTileAction,
+  runPersonalAction,
+  type PersonalPlanHandlers,
+} from "./settings/billing/personalGridHandlers";
+import { PlansBillingPicker } from "./settings/billing/PlansBillingPicker";
+import { WorkspaceBillingView } from "./settings/billing/WorkspaceBillingView";
 import CreateWorkspaceDialog from "./CreateWorkspaceDialog";
 import ProfileSection from "./settings/ProfileSection";
+import ToneStyleSection from "./settings/ToneStyleSection";
 import { formatAmount } from "../utils/formatAmount";
-import { getTranscriptionProvider } from "../models/ModelRegistry";
+import { enterpriseProviderName, getTranscriptionProvider } from "../models/ModelRegistry";
+import { useManagedScopeResolution } from "../stores/enterpriseIdentityStore";
 import { supportsLiveTranscriptionPreview } from "../utils/transcriptionPreview";
 
-export type SettingsSectionType =
-  | "account"
-  | "plansBilling"
-  | "workspace"
-  | "general"
-  | "hotkeys"
-  | "speechToText"
-  | "llms"
-  | "privacyData"
-  | "system";
+export type { SettingsSectionType };
 
 interface SettingsPageProps {
   activeSection?: SettingsSectionType;
-  onNavigateToSection?: (section: SettingsSectionType) => void;
+  onNavigateToSection?: (section: SettingsSectionType, subTab?: string) => void;
   /** When a legacy section ID was used (e.g. `meetings`), land on the matching sub-tab. */
   initialSubTab?: string;
+  speechTab?: SpeechTab;
+  onSpeechTabChange?: (tab: SpeechTab) => void;
+  llmTab?: LlmTab;
+  onLlmTabChange?: (tab: LlmTab) => void;
+  /** Takes the user to a teamspace in Notes (owned by the control panel, which closes Settings). */
+  onOpenTeamspace?: (localSpaceId: number) => void;
+  /** Which plan Plans & Billing shows; owned by the modal so a link can name it. */
+  billingRequest?: PlansBillingRequest;
+  onBillingRequestChange?: (request: PlansBillingRequest) => void;
 }
+
+const PERSONAL_BILLING_REQUEST: PlansBillingRequest = { kind: "personal" };
 
 const UI_LANGUAGE_OPTIONS: import("./ui/LanguageSelector").LanguageOption[] = [
   { value: "en", label: "English", flag: "🇺🇸" },
+  { value: "ar", label: "العربية", flag: "🇦🇪" },
   { value: "es", label: "Español", flag: "🇪🇸" },
   { value: "fr", label: "Français", flag: "🇫🇷" },
   { value: "de", label: "Deutsch", flag: "🇩🇪" },
@@ -184,39 +248,9 @@ const UI_LANGUAGE_OPTIONS: import("./ui/LanguageSelector").LanguageOption[] = [
 const RETENTION_DAY_OPTIONS = [1, 7, 14, 30, 60, 90];
 
 const RETENTION_SELECT_CLASS =
-  "h-7 rounded border border-border/70 bg-surface-1/80 px-2.5 text-xs font-medium text-foreground shadow-sm backdrop-blur-sm hover:border-border-hover hover:bg-surface-2/70 focus:outline-none focus:ring-2 focus:ring-ring/30 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 transition-colors duration-200";
+  "h-7 rounded border border-border/70 bg-surface-1/80 px-2.5 text-xs font-medium text-foreground shadow-sm hover:border-border-hover hover:bg-surface-2/70 focus:outline-none focus:ring-2 focus:ring-ring/30 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 transition-colors duration-200";
 
 const noop = () => {};
-
-function SettingsPanel({
-  children,
-  className = "",
-}: {
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      className={`rounded-lg border border-border/50 dark:border-border-subtle/70 bg-card/50 dark:bg-surface-2/50 backdrop-blur-sm divide-y divide-border/30 dark:divide-border-subtle/50 ${className}`}
-    >
-      {children}
-    </div>
-  );
-}
-
-function SettingsPanelRow({
-  children,
-  className = "",
-}: {
-  children: React.ReactNode;
-  className?: string;
-}) {
-  const { isCompact } = useSettingsLayout();
-
-  return (
-    <div className={`${isCompact ? "px-3 py-2.5" : "px-4 py-3"} ${className}`}>{children}</div>
-  );
-}
 
 function SectionHeader({
   title,
@@ -476,8 +510,8 @@ function GranolaImportSection({
 }
 
 interface TranscriptionSectionProps {
+  accountId?: string;
   isSignedIn: boolean;
-  startOnboarding: () => void;
   cloudTranscriptionMode: string;
   setCloudTranscriptionMode: (mode: string) => void;
   useLocalWhisper: boolean;
@@ -493,6 +527,8 @@ interface TranscriptionSectionProps {
   setWhisperModel: (model: string) => void;
   parakeetModel: string;
   setParakeetModel: (model: string) => void;
+  cohereModel: string;
+  setCohereModel: (model: string) => void;
   cloudTranscriptionBaseUrl?: string;
   setCloudTranscriptionBaseUrl: (url: string) => void;
   transcriptionMode: InferenceMode;
@@ -512,8 +548,8 @@ interface TranscriptionSectionProps {
 }
 
 function TranscriptionSection({
+  accountId,
   isSignedIn,
-  startOnboarding,
   cloudTranscriptionMode,
   setCloudTranscriptionMode,
   useLocalWhisper,
@@ -529,6 +565,8 @@ function TranscriptionSection({
   setWhisperModel,
   parakeetModel,
   setParakeetModel,
+  cohereModel,
+  setCohereModel,
   cloudTranscriptionBaseUrl,
   setCloudTranscriptionBaseUrl,
   transcriptionMode,
@@ -542,6 +580,17 @@ function TranscriptionSection({
   toast,
 }: TranscriptionSectionProps) {
   const { t } = useTranslation();
+  const policySnapshot = usePolicySnapshot();
+  const enterpriseTranscriptionSetupMode = useSettingsStore(
+    (s) => s.enterpriseTranscriptionSetupMode
+  );
+  const setEnterpriseTranscriptionSetupMode = useSettingsStore(
+    (s) => s.setEnterpriseTranscriptionSetupMode
+  );
+  const selfHostedHeaders = useSettingsStore((s) => s.selfHostedSttHeaders.dictation);
+  const setSelfHostedSttHeaders = useSettingsStore((s) => s.setSelfHostedSttHeaders);
+  const managed = useManagedScopeResolution("transcription", enterpriseTranscriptionSetupMode);
+  const managedAvailable = useManagedScopeResolution("transcription", "managed");
   const {
     modes: transcriptionModes,
     effectiveMode: effectiveTranscriptionMode,
@@ -554,7 +603,7 @@ function TranscriptionSection({
         description: t("settingsPage.transcription.modes.openwhisprDesc"),
         icon: <Cloud className="w-4 h-4" />,
         disabled: !isSignedIn,
-        badge: !isSignedIn ? t("common.freeAccountRequired") : undefined,
+        signInRequired: !isSignedIn,
       },
       {
         id: "providers",
@@ -574,28 +623,50 @@ function TranscriptionSection({
         description: t("settingsPage.transcription.modes.selfHostedDesc"),
         icon: <Network className="w-4 h-4" />,
       },
+      ...(isEnterpriseTranscriptionOfferable(policySnapshot)
+        ? [
+            {
+              id: "enterprise" as const,
+              label: t("settingsPage.transcription.modes.enterprise"),
+              description: t("settingsPage.transcription.modes.enterpriseDesc"),
+              icon: <ShieldCheck className="w-4 h-4" />,
+            },
+          ]
+        : []),
     ],
     "transcription",
     transcriptionMode,
-    { byokProviders: TRANSCRIPTION_POLICY_PROVIDER_IDS }
+    {
+      byokProviders: TRANSCRIPTION_POLICY_PROVIDER_IDS,
+      enterpriseProviders: TRANSCRIPTION_ENTERPRISE_POLICY_PROVIDER_IDS,
+    }
   );
   const handleTranscriptionModeSelect = (mode: InferenceMode) => {
     if (!isModeAllowed(mode)) return;
     if (mode === "openwhispr" && !isSignedIn) {
-      startOnboarding();
+      requestSignIn();
       return;
     }
-    if (mode === effectiveTranscriptionMode) return;
-    setTranscriptionMode(mode);
-    setUseLocalWhisper(mode === "local");
-    updateTranscriptionSettings({ useLocalWhisper: mode === "local" });
-    setCloudTranscriptionMode(mode === "openwhispr" ? "openwhispr" : "byok");
+    // Only the explicit enterprise controls change the shared setup mode. Managed setup
+    // outranks the personal mode, which stays as the user left it so "Use personal
+    // setup" returns to it.
+    if (mode === "enterprise") {
+      if (enterpriseTranscriptionSetupMode === "managed") return;
+      setEnterpriseTranscriptionSetupMode("managed");
+    } else {
+      if (mode === effectiveTranscriptionMode) return;
+      setTranscriptionMode(mode);
+      setUseLocalWhisper(mode === "local");
+      updateTranscriptionSettings({ useLocalWhisper: mode === "local" });
+      setCloudTranscriptionMode(mode === "openwhispr" ? "openwhispr" : "byok");
+    }
 
     const toastKey = {
       openwhispr: "switchedCloud",
       providers: "switchedProviders",
       local: "switchedLocal",
       "self-hosted": "switchedSelfHosted",
+      enterprise: "switchedEnterprise",
     }[mode];
     toast({
       title: t(`settingsPage.transcription.toasts.${toastKey}.title`),
@@ -607,13 +678,16 @@ function TranscriptionSection({
 
   const handleLocalModelSelect = useCallback(
     (modelId: string, providerId?: string) => {
-      if (providerId === "nvidia" || (!providerId && localTranscriptionProvider === "nvidia")) {
+      const provider = providerId ?? localTranscriptionProvider;
+      if (provider === "nvidia") {
         setParakeetModel(modelId);
+      } else if (provider === "cohere") {
+        setCohereModel(modelId);
       } else {
         setWhisperModel(modelId);
       }
     },
-    [localTranscriptionProvider, setParakeetModel, setWhisperModel]
+    [localTranscriptionProvider, setParakeetModel, setCohereModel, setWhisperModel]
   );
 
   const selectedCloudModelStreams = Boolean(
@@ -645,7 +719,13 @@ function TranscriptionSection({
       onCloudProviderSelect={setCloudTranscriptionProvider}
       selectedCloudModel={cloudTranscriptionModel}
       onCloudModelSelect={setCloudTranscriptionModel}
-      selectedLocalModel={localTranscriptionProvider === "nvidia" ? parakeetModel : whisperModel}
+      selectedLocalModel={
+        localTranscriptionProvider === "nvidia"
+          ? parakeetModel
+          : localTranscriptionProvider === "cohere"
+            ? cohereModel
+            : whisperModel
+      }
       onLocalModelSelect={handleLocalModelSelect}
       selectedLocalProvider={localTranscriptionProvider}
       onLocalProviderSelect={setLocalTranscriptionProvider}
@@ -666,28 +746,119 @@ function TranscriptionSection({
     />
   );
 
+  // Local decoding still serves meetings and uploads under a managed-config
+  // error, so this stays a card alongside the rest of the section (including
+  // the GPU selector below) instead of an early return that hides it.
+  const errorCard =
+    managed.kind === "error" ? (
+      <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3" role="alert">
+        <div className="flex items-start gap-2">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+          <div>
+            <p className="text-sm font-medium">
+              {t("settingsPage.aiModels.managedEnterprise.errorTitle")}
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {managed.messageKey ? t(managed.messageKey) : managed.message}
+            </p>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+  const managedCard =
+    managed.kind === "managed" ? (
+      <div className="space-y-3 rounded-lg border border-primary/20 bg-primary/[0.03] p-3">
+        <div className="flex items-start gap-2.5">
+          <div className="rounded-md bg-primary/10 p-1.5 text-primary">
+            <ShieldCheck className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium">
+              {t("settingsPage.aiModels.managedEnterprise.title")}
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {enterpriseProviderName(managed.provider)} ·{" "}
+              <span className="font-mono">{managed.model}</span>
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {t("settingsPage.aiModels.managedEnterprise.description")}
+            </p>
+          </div>
+        </div>
+        {managed.mode !== "managed_required" && managed.allowManualSetup && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setEnterpriseTranscriptionSetupMode("manual")}
+            >
+              {t("settingsPage.aiModels.managedEnterprise.usePersonalSetup")}
+            </Button>
+          </div>
+        )}
+      </div>
+    ) : null;
+
   return (
     <div className="space-y-4">
-      <InferenceModeSelector
-        modes={transcriptionModes}
-        activeMode={effectiveTranscriptionMode}
-        onSelect={handleTranscriptionModeSelect}
-      />
+      {errorCard}
+      {managedCard}
+      <EnterpriseAudioSettings />
+      {!errorCard && !managedCard && (
+        <>
+          {enterpriseTranscriptionSetupMode === "manual" && managedAvailable.kind === "managed" && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium">
+                  {t("settingsPage.aiModels.managedEnterprise.availableTitle")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("settingsPage.aiModels.managedEnterprise.availableDescription", {
+                    provider: enterpriseProviderName(managedAvailable.provider),
+                  })}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={() => setEnterpriseTranscriptionSetupMode("managed")}
+              >
+                {t("settingsPage.aiModels.managedEnterprise.useManaged")}
+              </Button>
+            </div>
+          )}
+          <InferenceModeSelector
+            modes={transcriptionModes}
+            activeMode={effectiveTranscriptionMode}
+            onSelect={handleTranscriptionModeSelect}
+          />
 
-      {effectiveTranscriptionMode === "providers" && renderTranscriptionPicker("cloud")}
-      {effectiveTranscriptionMode === "local" && renderTranscriptionPicker("local")}
-      {previewAvailable && renderPreviewToggle()}
+          {effectiveTranscriptionMode === "openwhispr" && accountId && (
+            <FourierPilotOption key={accountId} account={accountId} />
+          )}
+          {effectiveTranscriptionMode === "providers" && renderTranscriptionPicker("cloud")}
+          {effectiveTranscriptionMode === "local" && renderTranscriptionPicker("local")}
+          {previewAvailable && renderPreviewToggle()}
 
-      {effectiveTranscriptionMode === "self-hosted" && (
-        <SelfHostedPanel
-          service="transcription"
-          url={remoteTranscriptionUrl}
-          onUrlChange={setRemoteTranscriptionUrl}
-          model={remoteTranscriptionModel}
-          onModelChange={setRemoteTranscriptionModel}
-        />
+          {effectiveTranscriptionMode === "self-hosted" && (
+            <SelfHostedPanel
+              service="transcription"
+              url={remoteTranscriptionUrl}
+              onUrlChange={setRemoteTranscriptionUrl}
+              model={remoteTranscriptionModel}
+              onModelChange={setRemoteTranscriptionModel}
+              headers={selfHostedHeaders}
+              onHeadersChange={(rows) => setSelfHostedSttHeaders("dictation", rows)}
+            />
+          )}
+        </>
       )}
 
+      {/* Local decoding still serves meetings and uploads, so the GPU choice stays reachable. */}
       <GpuDeviceSelector purpose="transcription" />
     </div>
   );
@@ -748,54 +919,52 @@ function AiModelsSection({ useCleanupModel, setUseCleanupModel, toast }: AiModel
   };
 
   return (
-    <div className="space-y-4">
-      <SettingsPanel>
-        <SettingsPanelRow>
-          <SettingsRow
-            label={t("settingsPage.aiModels.enableTextCleanup")}
-            description={t("settingsPage.aiModels.enableTextCleanupDescription")}
-          >
-            <Toggle checked={useCleanupModel} onChange={setUseCleanupModel} />
-          </SettingsRow>
-        </SettingsPanelRow>
-      </SettingsPanel>
-
-      {useCleanupModel && (
-        <>
-          <InferenceConfigEditor scope="dictationCleanup" onModeChange={handleCleanupModeChange} />
-          <GpuDeviceSelector purpose="intelligence" />
-        </>
-      )}
-    </div>
+    <DictationCleanupSettings
+      enabled={useCleanupModel}
+      onEnabledChange={setUseCleanupModel}
+      onModeChange={handleCleanupModeChange}
+    >
+      <GpuDeviceSelector purpose="intelligence" />
+    </DictationCleanupSettings>
   );
 }
 
-type SpeechTab = "dictation" | "noteRecording" | "upload";
-type LlmTab =
-  | "dictationCleanup"
-  | "dictationAgent"
-  | "dictationTranslation"
-  | "noteFormatting"
-  | "chatIntelligence";
-
-const SPEECH_TABS: SpeechTab[] = ["dictation", "noteRecording", "upload"];
-const LLM_TABS: LlmTab[] = [
-  "dictationCleanup",
-  "dictationAgent",
-  "dictationTranslation",
-  "noteFormatting",
-  "chatIntelligence",
-];
-const AGENT_LLM_TABS = new Set<LlmTab>(["dictationAgent", "chatIntelligence"]);
-
-function useSubTab<T extends string>(storageKey: string, options: readonly T[], initial?: T) {
-  const [tab, setTab] = useLocalStorage<T>(storageKey, initial ?? options[0]);
+function useSubTab<T extends string>(
+  storageKey: string,
+  options: readonly T[],
+  initial?: T,
+  controlled?: T,
+  onSelect?: (tab: T) => void
+) {
+  const isControlled = controlled !== undefined && onSelect !== undefined;
+  const [localTab, setLocalTab] = useState<T>(() => {
+    if (isControlled) return options[0];
+    try {
+      const stored = localStorage.getItem(storageKey);
+      if (stored !== null) return JSON.parse(stored) as T;
+    } catch {
+      // fall through to default
+    }
+    return initial ?? options[0];
+  });
+  const setUncontrolledTab = useCallback(
+    (next: T) => {
+      setLocalTab(next);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(next));
+      } catch (error) {
+        console.error(`Error setting localStorage key "${storageKey}":`, error);
+      }
+    },
+    [storageKey]
+  );
   useEffect(() => {
-    if (initial && initial !== tab) setTab(initial);
+    if (!isControlled && initial && initial !== localTab) setUncontrolledTab(initial);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initial]);
-  const safeTab = options.includes(tab) ? tab : options[0];
-  return [safeTab, setTab] as const;
+  }, [initial, isControlled]);
+  const rawTab = isControlled ? controlled : localTab;
+  const safeTab = options.includes(rawTab) ? rawTab : options[0];
+  return [safeTab, isControlled ? onSelect : setUncontrolledTab] as const;
 }
 
 function VADLabelWithInfo({ label, description }: { label: string; description: string }) {
@@ -818,10 +987,6 @@ function VADLabelWithInfo({ label, description }: { label: string; description: 
       </Popover>
     </div>
   );
-}
-
-function TabPanel({ active, children }: { active: boolean; children: React.ReactNode }) {
-  return <div className={active ? undefined : "hidden"}>{children}</div>;
 }
 
 // "Gabriel Stein" → "GS"; single names fall back to their first letter.
@@ -864,17 +1029,27 @@ export function AccountAvatar({ image, name }: { image?: string | null; name: st
 
 function SpeechToTextTabs({
   initialTab,
+  selectedTab,
+  onSelectTab,
   renderDictation,
   renderNoteRecording,
   renderUpload,
 }: {
   initialTab?: SpeechTab;
+  selectedTab?: SpeechTab;
+  onSelectTab?: (tab: SpeechTab) => void;
   renderDictation: () => React.ReactNode;
   renderNoteRecording: () => React.ReactNode;
   renderUpload: () => React.ReactNode;
 }) {
   const { t } = useTranslation();
-  const [tab, setTab] = useSubTab<SpeechTab>("settings.speechToTextTab", SPEECH_TABS, initialTab);
+  const [tab, setTab] = useSubTab<SpeechTab>(
+    "settings.speechToTextTab",
+    SPEECH_TABS,
+    initialTab,
+    selectedTab,
+    onSelectTab
+  );
 
   const subTabs = [
     { id: "dictation", name: t("settingsPage.speechToText.tabs.dictation") },
@@ -905,12 +1080,15 @@ function SpeechToTextTabs({
       <TabPanel active={tab === "dictation"}>{renderDictation()}</TabPanel>
       <TabPanel active={tab === "noteRecording"}>{renderNoteRecording()}</TabPanel>
       <TabPanel active={tab === "upload"}>{renderUpload()}</TabPanel>
+      <LocalOffInstalledModels scope="transcription" />
     </div>
   );
 }
 
 function LlmsTabs({
   initialTab,
+  selectedTab,
+  onSelectTab,
   renderDictationCleanup,
   renderDictationAgent,
   renderDictationTranslation,
@@ -918,6 +1096,8 @@ function LlmsTabs({
   renderChatIntelligence,
 }: {
   initialTab?: LlmTab;
+  selectedTab?: LlmTab;
+  onSelectTab?: (tab: LlmTab) => void;
   renderDictationCleanup: () => React.ReactNode;
   renderDictationAgent: () => React.ReactNode;
   renderDictationTranslation: () => React.ReactNode;
@@ -929,7 +1109,13 @@ function LlmsTabs({
   const visibleTabIds = agentAllowed
     ? LLM_TABS
     : LLM_TABS.filter((tabId) => !AGENT_LLM_TABS.has(tabId));
-  const [tab, setTab] = useSubTab<LlmTab>("settings.llmsTab", visibleTabIds, initialTab);
+  const [tab, setTab] = useSubTab<LlmTab>(
+    "settings.llmsTab",
+    visibleTabIds,
+    initialTab,
+    selectedTab,
+    onSelectTab
+  );
 
   const subTabs = [
     { id: "dictationCleanup", name: t("settingsPage.llms.tabs.dictationCleanup") },
@@ -966,6 +1152,7 @@ function LlmsTabs({
       {agentAllowed && (
         <TabPanel active={tab === "chatIntelligence"}>{renderChatIntelligence()}</TabPanel>
       )}
+      <LocalOffInstalledModels scope="llm" />
     </div>
   );
 }
@@ -992,7 +1179,7 @@ function GpuDeviceSelector({ purpose }: { purpose: "transcription" | "intelligen
   if (!loaded || gpus.length < 2) return null;
 
   return (
-    <div className="border-t border-border/40 pt-4 mt-4">
+    <div className="border-t border-border/70 pt-4 mt-4">
       <SectionHeader
         title={t(`settingsPage.${purpose}.gpuDevice.title`)}
         description={t(`settingsPage.${purpose}.gpuDevice.description`)}
@@ -1007,7 +1194,7 @@ function GpuDeviceSelector({ purpose }: { purpose: "transcription" | "intelligen
                 setSelectedUuid(uuid);
                 await window.electronAPI?.setGpuDeviceIndex?.(purpose, uuid);
               }}
-              className="w-full appearance-none rounded-md border border-border bg-background px-3 pr-10 py-2 text-sm"
+              className="w-full appearance-none rounded-md border border-border bg-background px-3 pe-10 py-2 text-sm"
             >
               {gpus.map((gpu) => (
                 <option key={gpu.uuid} value={gpu.uuid}>
@@ -1016,7 +1203,7 @@ function GpuDeviceSelector({ purpose }: { purpose: "transcription" | "intelligen
               ))}
             </select>
             <svg
-              className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground"
+              className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground"
               xmlns="http://www.w3.org/2000/svg"
               viewBox="0 0 24 24"
               fill="none"
@@ -1038,7 +1225,15 @@ export default function SettingsPage({
   activeSection = "general",
   onNavigateToSection,
   initialSubTab,
+  speechTab,
+  onSpeechTabChange,
+  llmTab,
+  onLlmTabChange,
+  onOpenTeamspace,
+  billingRequest = PERSONAL_BILLING_REQUEST,
+  onBillingRequestChange,
 }: SettingsPageProps) {
+  const registryVersion = useRegistryVersion();
   const { isCompact } = useSettingsLayout();
   const {
     confirmDialog,
@@ -1054,6 +1249,7 @@ export default function SettingsPage({
     whisperModel,
     localTranscriptionProvider,
     parakeetModel,
+    cohereModel,
     uiLanguage,
     preferredLanguage,
     chineseScriptPreference,
@@ -1076,6 +1272,7 @@ export default function SettingsPage({
     setWhisperModel,
     setLocalTranscriptionProvider,
     setParakeetModel,
+    setCohereModel,
     setCloudTranscriptionProvider,
     setCloudTranscriptionModel,
     setCloudTranscriptionBaseUrl,
@@ -1103,8 +1300,8 @@ export default function SettingsPage({
     setNotifyMeetingDetection,
     notifyCalendarReminders,
     setNotifyCalendarReminders,
-    notifyUpdates,
-    setNotifyUpdates,
+    autoUpdatesEnabled,
+    setAutoUpdatesEnabled,
     audioCuesEnabled,
     setAudioCuesEnabled,
     pauseMediaOnDictation,
@@ -1123,6 +1320,7 @@ export default function SettingsPage({
     setPanelStartPosition,
     cloudBackupEnabled,
     setCloudBackupEnabled,
+    insightsSyncEnabled,
     telemetryEnabled,
     setTelemetryEnabled,
     audioRetentionDays,
@@ -1158,6 +1356,13 @@ export default function SettingsPage({
     setWhisperVadSamplesOverlap,
   } = useSettings();
 
+  const meetingProcessDetection = useSettingsStore((state) => state.meetingProcessDetection);
+  const meetingDetectionIgnoredApps = useSettingsStore(
+    (state) => state.meetingDetectionIgnoredApps
+  );
+  const setMeetingDetectionIgnoredApps = useSettingsStore(
+    (state) => state.setMeetingDetectionIgnoredApps
+  );
   const voiceAgentKey = useSettingsStore((s) => s.voiceAgentKey);
   const setVoiceAgentKey = useSettingsStore((s) => s.setVoiceAgentKey);
   const translationKey = useSettingsStore((s) => s.translationKey);
@@ -1182,6 +1387,7 @@ export default function SettingsPage({
 
   const [currentVersion, setCurrentVersion] = useState<string>("");
   const [isRemovingModels, setIsRemovingModels] = useState(false);
+  const [retiredLocalModels, setRetiredLocalModels] = useState<Array<{ name: string }>>([]);
   const [cachePathHint, setCachePathHint] = useState(
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
       ? "%USERPROFILE%\\.cache\\openwhispr"
@@ -1207,12 +1413,20 @@ export default function SettingsPage({
     downloadUpdate,
     installUpdate: installUpdateAction,
     getAppVersion,
-    error: updateError,
-    clearError: clearUpdateError,
   } = useUpdater();
+
+  const organizationManagesUpdates = updateStatus.updateMode === "it_managed";
+  const updatePolicyUnavailable =
+    updateStatus.policyReady === false && updateStatus.policyUnavailable === true;
+  const updatePolicyPending = updateStatus.policyReady === false && !updatePolicyUnavailable;
+  const updateToggleLocked =
+    updatePolicyPending || updateStatus.updateMode === "always_on" || organizationManagesUpdates;
 
   const isUpdateAvailable =
     !updateStatus.isDevelopment && (updateStatus.updateAvailable || updateStatus.updateDownloaded);
+  const showUpdateDetails =
+    !organizationManagesUpdates &&
+    (isUpdateAvailable || updateStatus.updateDownloaded || updateInfo?.releaseNotes);
 
   const migration = useMigration();
 
@@ -1253,11 +1467,27 @@ export default function SettingsPage({
   const handleClearAllAudio = async () => {
     if (!window.electronAPI?.deleteAllAudio) return;
     try {
-      await window.electronAPI.deleteAllAudio();
+      const result = await window.electronAPI.deleteAllAudio();
+      if (result?.failed) {
+        const usage = await window.electronAPI.getAudioStorageUsage?.().catch(() => null);
+        if (usage) setAudioStorageUsage(usage);
+        toast({
+          title: t("settingsPage.privacy.clearHistoryAudio"),
+          description: t("common.error"),
+          variant: "destructive",
+        });
+        return;
+      }
       setAudioStorageUsage({ fileCount: 0, totalBytes: 0 });
-      toast({ title: t("settingsPage.privacy.clearAllAudio"), variant: "default" });
+      toast({ title: t("settingsPage.privacy.clearHistoryAudio"), variant: "default" });
     } catch {
-      // silent fail
+      const usage = await window.electronAPI.getAudioStorageUsage?.().catch(() => null);
+      if (usage) setAudioStorageUsage(usage);
+      toast({
+        title: t("settingsPage.privacy.clearHistoryAudio"),
+        description: t("common.error"),
+        variant: "destructive",
+      });
     }
   };
 
@@ -1268,6 +1498,7 @@ export default function SettingsPage({
     hasYdotool: boolean;
     hasYdotoold: boolean;
     hasWtype: boolean;
+    hasWlCopy: boolean;
     daemonRunning: boolean;
     hasService: boolean;
     hasUinput: boolean;
@@ -1275,8 +1506,8 @@ export default function SettingsPage({
     hasGroup: boolean;
     isKde: boolean;
     isWlroots: boolean;
-    hasXclip: boolean;
-    hasXsel: boolean;
+    isCosmic: boolean;
+    requiresWlCopy: boolean;
     isNixOS: boolean;
   } | null>(null);
   const [ydotoolGuideKey, setYdotoolGuideKey] = useState<string | null>(null);
@@ -1297,31 +1528,56 @@ export default function SettingsPage({
   const billingWorkspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const billingWorkspacesLoaded = useWorkspaceStore((s) => s.loaded);
-  const [enterpriseCheckoutOpen, setEnterpriseCheckoutOpen] = useState(false);
-  const [enterpriseWorkspaceCreateOpen, setEnterpriseWorkspaceCreateOpen] = useState(false);
-  // Until the store resolves, an empty list would make enterpriseTileCta answer
-  // "createWorkspace" for everyone — including members who must never be routed
-  // into creating a workspace. Fall back to contact sales for that window.
-  const enterpriseCta: EnterpriseTileCta = billingWorkspacesLoaded
-    ? enterpriseTileCta(billingWorkspaces, activeWorkspaceId)
-    : { action: "contactSales", ownerName: null };
-  const coveringWorkspaces = billingWorkspaces.filter((workspace) =>
-    usage?.entitledWorkspaceIds?.includes(workspace.id)
-  );
-  const coveringWorkspaceNames = coveringWorkspaces.map((workspace) => workspace.name);
-  // Reads the usage payload, not the workspace store, so the upgrade affordances
-  // stay hidden across the window where the store is still loading.
-  const isWorkspaceCovered =
-    !usage?.isPersonallySubscribed && (usage?.entitledWorkspaceIds?.length ?? 0) > 0;
-  // Null until the store resolves, so the label waits rather than guessing a tier.
-  const coveringPlanLabel =
-    isWorkspaceCovered && coveringWorkspaces.length
-      ? t(
-          `settingsPage.workspace.billing.planLabel.${highestPlan(
-            coveringWorkspaces.map((workspace) => workspace.plan)
-          )}`
-        )
-      : null;
+  const billingWorkspacesError = useWorkspaceStore((s) => s.error);
+  const defaultWorkspaceId = useWorkspaceStore((s) => s.defaultWorkspaceId);
+  const [createWorkspaceOpen, setCreateWorkspaceOpen] = useState(false);
+  const billingView = resolveBillingView(billingRequest, {
+    loaded: billingWorkspacesLoaded,
+    error: billingWorkspacesError,
+    workspaces: billingWorkspaces,
+  });
+  useEffect(() => {
+    if (!onBillingRequestChange) return;
+    const settled = settleBillingRequest(billingRequest, {
+      loaded: billingWorkspacesLoaded,
+      error: billingWorkspacesError,
+      workspaces: billingWorkspaces,
+    });
+    if (settled !== billingRequest) onBillingRequestChange(settled);
+  }, [
+    billingRequest,
+    billingWorkspaces,
+    billingWorkspacesError,
+    billingWorkspacesLoaded,
+    onBillingRequestChange,
+  ]);
+  // The grid's Pro badge is the personal plan; these mark what workspaces provide.
+  const workspacePlans = billingWorkspacesLoaded
+    ? entitledWorkspacePlans(billingWorkspaces)
+    : new Set<string>();
+  const enterpriseAction = billingWorkspacesLoaded
+    ? enterpriseManageAction(billingWorkspaces, activeWorkspaceId)
+    : null;
+  const businessAction = billingWorkspacesLoaded
+    ? businessDowngradeAction(billingWorkspaces, activeWorkspaceId)
+    : null;
+  const businessTile = businessTileAction({
+    // Until usage loads, its covering ids read as none, which would offer a covered member a workspace.
+    listLoaded: billingWorkspacesLoaded && usage?.status === "success",
+    listError: billingWorkspacesError,
+    entitledWorkspaceIds: usage?.entitledWorkspaceIds,
+    workspaces: billingWorkspaces,
+    defaultWorkspaceId,
+  });
+  const enterpriseTile = enterpriseTileAction({
+    // Until usage loads, its covering ids read as none, which would ask a covered member to contact sales.
+    listLoaded: billingWorkspacesLoaded && usage?.status === "success",
+    listError: billingWorkspacesError,
+    entitledWorkspaceIds: usage?.entitledWorkspaceIds,
+    workspaces: billingWorkspaces,
+    defaultWorkspaceId,
+    activeWorkspaceId,
+  });
   const hasShownApproachingToast = useRef(false);
   useEffect(() => {
     if (usage?.isApproachingLimit && !hasShownApproachingToast.current) {
@@ -1371,17 +1627,17 @@ export default function SettingsPage({
   // surface it and return the result so HotkeyListInput rolls the row back.
   const [isAgentHotkeyCommitting, setIsAgentHotkeyCommitting] = useState(false);
   const commitAgentHotkey = useCallback(
-    async (setter: (key: string) => Promise<boolean>, key: string) => {
+    async (setter: (key: string) => Promise<HotkeyRegistrationResult>, key: string) => {
       setIsAgentHotkeyCommitting(true);
       try {
-        const ok = await setter(key);
-        if (!ok) {
+        const result = await setter(key);
+        if (!result.success) {
           showAlertDialog({
             title: t("hooks.hotkeyRegistration.titles.notRegistered"),
-            description: t("hooks.hotkeyRegistration.errors.failedToRegister"),
+            description: result.message || t("hooks.hotkeyRegistration.errors.failedToRegister"),
           });
         }
-        return ok;
+        return result.success;
       } finally {
         setIsAgentHotkeyCommitting(false);
       }
@@ -1449,13 +1705,31 @@ export default function SettingsPage({
     isUsingNativeShortcut,
     isUsingHyprland,
     hyprlandConfigStatus,
-    supportsPushToTalk,
+    gnomeHoldReleaseKey,
+    gnomeHoldInputAccessDenied,
     pushToTalkUnavailableReason,
+    linuxInputAccessDenied,
   } = useHotkeyModeInfo("settings", dictationKey);
   const [effectiveDefaultHotkey, setEffectiveDefaultHotkey] = useState<string | null>(null);
   const [linuxPttAvailable, setLinuxPttAvailable] = useState(true);
 
   const platform = getCachedPlatform();
+
+  const [modelListUpdates, setModelListUpdates] = useState(true);
+  useEffect(() => {
+    window.electronAPI
+      ?.getModelRegistryUpdates?.()
+      .then(setModelListUpdates)
+      .catch(() => {});
+  }, []);
+  const updateModelListUpdates = async (enabled: boolean) => {
+    setModelListUpdates(enabled);
+    const result = await window.electronAPI?.setModelRegistryUpdates?.(enabled);
+    if (result && !result.success) {
+      setModelListUpdates(!enabled);
+      logger.error("Failed to save model list updates", { error: result.error }, "settings");
+    }
+  };
 
   const [autoStartEnabled, setAutoStartEnabled] = useState(false);
   const [autoStartNeedsApproval, setAutoStartNeedsApproval] = useState(false);
@@ -1481,9 +1755,14 @@ export default function SettingsPage({
       notificationsEnabled,
       notifyMeetingDetection,
       notifyCalendarReminders,
-      notifyUpdates,
+      meetingProcessDetection,
     });
-  }, [notificationsEnabled, notifyMeetingDetection, notifyCalendarReminders, notifyUpdates]);
+  }, [
+    notificationsEnabled,
+    notifyMeetingDetection,
+    notifyCalendarReminders,
+    meetingProcessDetection,
+  ]);
 
   const handleAutoStartChange = async (enabled: boolean) => {
     if (!window.electronAPI?.setAutoStartEnabled) return;
@@ -1588,16 +1867,6 @@ export default function SettingsPage({
   }, [toast, t, setActivationMode]);
 
   useEffect(() => {
-    if (updateError) {
-      showAlertDialog({
-        title: t("settingsPage.general.updates.dialogs.updateError.title"),
-        description: t("settingsPage.general.updates.dialogs.updateError.description"),
-      });
-      clearUpdateError();
-    }
-  }, [updateError, showAlertDialog, clearUpdateError, t]);
-
-  useEffect(() => {
     if (installInitiated) {
       if (installTimeoutRef.current) {
         clearTimeout(installTimeoutRef.current);
@@ -1633,6 +1902,37 @@ export default function SettingsPage({
     });
   };
 
+  const refreshRetiredLocalModels = useCallback(async () => {
+    setRetiredLocalModels(
+      (await window.electronAPI?.listRetiredLocalModels?.(selectedLocalSpeechModelIds())) ?? []
+    );
+  }, []);
+
+  useEffect(() => {
+    void refreshRetiredLocalModels().catch(() => {});
+  }, [refreshRetiredLocalModels, registryVersion]);
+
+  const handleRemoveRetiredModels = useCallback(() => {
+    showConfirmDialog({
+      title: t("settingsPage.developer.retiredModels.confirmTitle"),
+      description: t("settingsPage.developer.retiredModels.confirmDescription"),
+      confirmText: t("settingsPage.developer.removeModels.confirmText"),
+      variant: "destructive",
+      onConfirm: async () => {
+        const result = await window.electronAPI?.deleteRetiredLocalModels?.(
+          selectedLocalSpeechModelIds()
+        );
+        await refreshRetiredLocalModels();
+        if (!result?.success) {
+          showAlertDialog({
+            title: t("settingsPage.developer.removeModels.failedTitle"),
+            description: t("settingsPage.developer.retiredModels.failedDescription"),
+          });
+        }
+      },
+    });
+  }, [refreshRetiredLocalModels, showConfirmDialog, showAlertDialog, t]);
+
   const handleRemoveModels = useCallback(() => {
     if (isRemovingModels) return;
 
@@ -1644,25 +1944,23 @@ export default function SettingsPage({
       onConfirm: async () => {
         setIsRemovingModels(true);
         try {
-          const results = await Promise.allSettled([
-            window.electronAPI?.deleteAllWhisperModels?.(),
-            window.electronAPI?.deleteAllParakeetModels?.(),
-            window.electronAPI?.modelDeleteAll?.(),
-          ]);
-
-          const anyFailed = results.some(
-            (r) =>
-              r.status === "rejected" || (r.status === "fulfilled" && r.value && !r.value.success)
-          );
-
-          if (anyFailed) {
+          const result = await window.electronAPI.modelDeleteAll({ includeSpeech: true });
+          if (!result.success) {
+            if (result.code !== "MEETING_MODEL_IN_USE") {
+              window.dispatchEvent(new Event("openwhispr-models-cleared"));
+            }
             showAlertDialog({
               title: t("settingsPage.developer.removeModels.failedTitle"),
-              description: t("settingsPage.developer.removeModels.failedDescription"),
+              description: t(
+                result.code === "MEETING_MODEL_IN_USE"
+                  ? "transcription.deleteModel.recordingInProgress"
+                  : "settingsPage.developer.removeModels.failedDescription"
+              ),
             });
           } else {
             // Every local model is gone, so no local selection can still resolve.
             clearMissingLocalModelSelections(() => false);
+            discardPendingLocalSetup();
             window.dispatchEvent(new Event("openwhispr-models-cleared"));
             showAlertDialog({
               title: t("settingsPage.developer.removeModels.successTitle"),
@@ -1681,28 +1979,78 @@ export default function SettingsPage({
     });
   }, [isRemovingModels, cachePathHint, showConfirmDialog, showAlertDialog, t]);
 
-  const { isSignedIn, isLoaded, user, refetch } = useAuth();
-  // Signed out there is nothing to load and the plan grid is purely
-  // promotional; signed in, no card may claim a plan until usage confirms one.
-  const planStateKnown = !isSignedIn || usage?.status === "success";
-  const proCardCta = decideProPlanCardCta({
-    isSignedIn,
-    planStateKnown,
-    isPersonallySubscribed: usage?.isPersonallySubscribed ?? false,
-    plan: usage?.plan ?? "free",
-    isTrial: usage?.isTrial ?? false,
-    isWorkspaceCovered,
-  });
-  const [isSigningOut, setIsSigningOut] = useState(false);
+  const { isSignedIn, isLoaded, user, refetch, isOfflineAccount } = useAuth();
+  const {
+    canToggleSync: canToggleInsightsSync,
+    disableInsightsSync,
+    enableInsightsSync,
+    optInDialog: insightsOptInDialog,
+    syncAllowedByPolicy: insightsSyncAllowedByPolicy,
+  } = useInsightsSyncOptIn();
+  const {
+    enabled: leaderboardParticipationEnabled,
+    error: leaderboardParticipationError,
+    join: joinLeaderboard,
+    leave: leaveLeaderboard,
+    leavePending: leaderboardLeavePending,
+    ready: leaderboardParticipationReady,
+    updating: leaderboardParticipationUpdating,
+  } = useLeaderboardParticipation({ autoRefresh: activeSection === "privacyData" });
+  const [leaderboardPreferencePending, setLeaderboardPreferencePending] = useState(false);
+  const updateLeaderboardParticipation = useCallback(
+    async (enabled: boolean) => {
+      if (!isSignedIn || !leaderboardParticipationReady || leaderboardPreferencePending) return;
+      setLeaderboardPreferencePending(true);
+      try {
+        if (enabled) {
+          if (
+            !effectiveDataRetentionEnabled ||
+            !insightsSyncAllowedByPolicy ||
+            (!insightsSyncEnabled && !(await enableInsightsSync({ confirmWhenEmpty: true })))
+          )
+            return;
+          if (!(await joinLeaderboard())) {
+            toast({
+              title: t("insights.leaderboard.activationError"),
+              variant: "destructive",
+            });
+          }
+          return;
+        }
+
+        if (!(await leaveLeaderboard())) {
+          toast({ title: t("insights.leaderboard.leavePending") });
+        }
+      } finally {
+        setLeaderboardPreferencePending(false);
+      }
+    },
+    [
+      effectiveDataRetentionEnabled,
+      enableInsightsSync,
+      insightsSyncAllowedByPolicy,
+      insightsSyncEnabled,
+      isSignedIn,
+      joinLeaderboard,
+      leaderboardParticipationReady,
+      leaderboardPreferencePending,
+      leaveLeaderboard,
+      t,
+      toast,
+    ]
+  );
+  const formatPersonalBillingDate = useCallback(
+    (iso: string): string => formatBillingDate(iso, i18n.language),
+    [i18n.language]
+  );
+  const { requestSignOut, isSigningOut } = useSignOut({ showConfirmDialog, showAlertDialog });
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [isDeleteAccountDialogOpen, setIsDeleteAccountDialogOpen] = useState(false);
   const [eraseDeviceData, setEraseDeviceData] = useState(false);
-  const { openBillingPortal, isOpening: isOpeningBilling } = useBillingPortal(usage);
-  const [billingState, setBillingState] = useState<Record<string, boolean>>({
-    pro: true,
-    business: true,
-  });
-  const [checkoutTier, setCheckoutTier] = useState<string | null>(null);
+  const [yearlyBilling, setYearlyBilling] = useState(true);
+  const [proCheckoutOpening, setProCheckoutOpening] = useState(false);
+  // The portal opens for several actions; only the one clicked should spin.
+  const [portalAction, setPortalAction] = useState<PersonalAction["kind"] | null>(null);
   const [switchPreview, setSwitchPreview] = useState<{
     plan: "monthly" | "annual";
     tier: "pro" | "business";
@@ -1714,12 +2062,6 @@ export default function SettingsPage({
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  const startOnboarding = useCallback(() => {
-    localStorage.setItem("pendingCloudMigration", "true");
-    resetOnboardingProgress(localStorage);
-    window.location.reload();
-  }, []);
-
   const handleSwitchPlan = useCallback(
     async (plan: "monthly" | "annual", tier: "pro" | "business") => {
       setPreviewLoading(true);
@@ -1728,8 +2070,7 @@ export default function SettingsPage({
         if (!preview.success) {
           toast({
             title: t("settingsPage.account.checkout.couldNotOpenTitle"),
-            description:
-              preview.error || t("settingsPage.account.checkout.couldNotOpenDescription"),
+            description: preview.error || t(checkoutErrorDescriptionKey(preview.code)),
           });
           return;
         }
@@ -1763,54 +2104,112 @@ export default function SettingsPage({
     } else {
       toast({
         title: t("settingsPage.account.checkout.couldNotOpenTitle"),
-        description: result.error || t("settingsPage.account.checkout.couldNotOpenDescription"),
+        description: result.error || t(checkoutErrorDescriptionKey(result.code)),
       });
     }
   }, [switchPreview, usage, toast, t]);
 
-  const handleCheckout = useCallback(
-    async (plan: "monthly" | "annual", tier: "pro" | "business") => {
-      setCheckoutTier(tier);
-      const result = await usage.openCheckout({ plan, tier });
-      setCheckoutTier(null);
+  const subscribePro = useCallback(async () => {
+    if (!usage) return;
+    setProCheckoutOpening(true);
+    try {
+      const result = await usage.openCheckout({
+        plan: billingIntervalChoice(yearlyBilling),
+        tier: "pro",
+      });
       if (!result.success) {
         toast({
           title: t("settingsPage.account.checkout.couldNotOpenTitle"),
-          description: t("settingsPage.account.checkout.couldNotOpenDescription"),
+          description: t(checkoutErrorDescriptionKey(result.code)),
+          variant: "destructive",
         });
       }
-    },
-    [usage, toast, t]
-  );
-
-  const handleSignOut = useCallback(async () => {
-    setIsSigningOut(true);
-    try {
-      // Clear account-scoped renderer/session state before ending the session.
-      // Workspace-owned rows remain cached behind their membership boundary.
-      await syncService.purgeTeamSpacesForSignOut();
-      await signOut();
-      window.location.reload();
-    } catch (error) {
-      logger.error("Sign out failed", error, "auth");
-      showAlertDialog({
-        title: t("settingsPage.account.signOut.failedTitle"),
-        description: t("settingsPage.account.signOut.failedDescription"),
-      });
     } finally {
-      setIsSigningOut(false);
+      setProCheckoutOpening(false);
     }
-  }, [showAlertDialog, t]);
+  }, [usage, yearlyBilling, toast, t]);
 
+  // One plan per workspace: the active workspace's plan, in place of the Personal view and picker.
+  const planView = isSignedIn
+    ? workspacePlanView(
+        billingWorkspacesLoaded,
+        settingsWorkspace(billingWorkspaces, activeWorkspaceId)
+      )
+    : null;
+  const billingEnabled =
+    Boolean(AUTH_URL) && activeSection === "plansBilling" && isLoaded && !planView;
+  const { state: personalState, refreshSummary: refreshPersonalSummary } = usePersonalPlanBilling({
+    enabled: billingEnabled,
+    view: billingView.kind,
+    signedIn: Boolean(isSignedIn),
+    usage: usage ?? null,
+    coveringWorkspaceNames: coveringWorkspaces(usage?.entitledWorkspaceIds, billingWorkspaces).map(
+      (workspace) => workspace.name
+    ),
+    businessAction: businessTile,
+    hasWorkspacePlanAction: Boolean(
+      businessAction || enterpriseAction || enterpriseTile.kind === "viewWorkspace"
+    ),
+  });
+  const { openBillingPortal, isOpening: isOpeningBilling } = useBillingPortal(
+    usage,
+    billingEnabled &&
+      billingView.kind === "personal" &&
+      personalState.kind === "ready" &&
+      personalState.actions.some((action) => action.kind === "manageBilling")
+  );
+  const showCreatorLink = showsCreatorLink(usage ?? null);
+  const personalHandlers: PersonalPlanHandlers = {
+    subscribePro: () => void subscribePro(),
+    openBillingPortal: () => void openBillingPortal(refreshPersonalSummary),
+    openExternal: (url) => void window.electronAPI?.openExternal?.(url),
+    signIn: requestSignIn,
+    retry: () => void usage?.retry(),
+    viewWorkspace: (workspaceId) => onBillingRequestChange?.({ kind: "workspace", workspaceId }),
+    createWorkspace: () => setCreateWorkspaceOpen(true),
+  };
+  const handlePersonalAction = (action: PersonalAction): void => {
+    setPortalAction(action.kind);
+    runPersonalAction(action, personalHandlers);
+  };
+  const busyAction = personalBusyAction({
+    proCheckoutOpening,
+    isRetrying: Boolean(usage?.isRetrying),
+    isOpeningBilling,
+    portalAction,
+  });
+  const proCardKind = personalProCardKind({
+    signedIn: Boolean(isSignedIn),
+    state: personalState,
+    usage: usage ?? null,
+  });
+  const proCardAction: ProCardAction =
+    proCardKind === "subscribe"
+      ? { kind: "subscribe", busy: proCheckoutOpening, onClick: () => void subscribePro() }
+      : proCardKind === "downgrade"
+        ? {
+            kind: "downgrade",
+            busy: previewLoading || Boolean(usage?.checkoutLoading),
+            onClick: () => void handleSwitchPlan(billingIntervalChoice(yearlyBilling), "pro"),
+          }
+        : { kind: proCardKind };
+
+  const deletionGeneration = useRef<number | null>(null);
   const handleDeleteAccount = useCallback(() => {
+    deletionGeneration.current = user?.id ? getBoundSessionGeneration(user.id) : null;
     setEraseDeviceData(false);
     setIsDeleteAccountDialogOpen(true);
-  }, []);
+  }, [user?.id]);
 
   const confirmDeleteAccount = useCallback(async () => {
     const accountId = user?.id;
     const authGeneration = getValidatedAuthGeneration();
-    if (!accountId || authGeneration == null) {
+    if (
+      !accountId ||
+      authGeneration == null ||
+      deletionGeneration.current !== authGeneration ||
+      getBoundSessionGeneration(accountId) !== authGeneration
+    ) {
       showAlertDialog({
         title: t("settingsPage.account.deleteAccount.failedTitle"),
         description: t("settingsPage.account.deleteAccount.failedDescription"),
@@ -1818,29 +2217,30 @@ export default function SettingsPage({
       return;
     }
 
+    // A background answer must not write under an account whose data is about to go.
+    resetChatForAccountChange();
     setIsDeletingAccount(true);
     try {
       const result = await executeAccountDeletion({
+        authGeneration,
         eraseDeviceData,
         dependencies: {
           deleteRemoteAccount: deleteAccount,
           deleteLocalAccountData: async () => {
             const cleanup = await window.electronAPI?.deleteAccountData?.(
               accountId,
-              authGeneration
+              authGeneration,
+              { erasingDevice: eraseDeviceData }
             );
             if (!cleanup?.success) {
               throw new Error(cleanup?.error ?? "Could not remove local account data");
             }
+            syncService.forgetAccount(accountId);
           },
-          clearWorkspaceSessionState: () => syncService.purgeTeamSpacesForSignOut(),
-          signOut,
-          eraseDeviceData: async () => {
-            const cleanup = await window.electronAPI?.cleanupApp();
-            if (!cleanup?.success) {
-              throw new Error(cleanup?.errors?.join(", ") || "Could not erase device data");
-            }
-          },
+          clearWorkspaceSessionState: (generation) =>
+            syncService.purgeTeamSpacesForSignOut(generation),
+          signOut: signOutDeletedAccount,
+          eraseDeviceData: (generation) => window.electronAPI.cleanupApp(generation),
         },
       });
 
@@ -1851,7 +2251,12 @@ export default function SettingsPage({
             ? t("settingsPage.account.deleteAccount.partialCleanupDescription")
             : t("settingsPage.account.deleteAccount.successDescription"),
       });
-      setTimeout(() => window.location.reload(), 1000);
+      // cleanup-app leaves the database closed; only a relaunch reopens it.
+      setTimeout(() => {
+        void reloadAfterAccountDeletion(result.signedOutGeneration, eraseDeviceData).catch(
+          (error) => logger.error("Could not reload after account deletion", error, "auth")
+        );
+      }, 1000);
     } catch (error) {
       logger.error("Account deletion failed", error, "auth");
       showAlertDialog({
@@ -1902,6 +2307,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.threshold.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="0.01"
                 min="0.1"
@@ -1916,6 +2322,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.minSpeechDurationMs.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="10"
                 min="50"
@@ -1930,6 +2337,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.minSilenceDurationMs.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="10"
                 min="50"
@@ -1944,6 +2352,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.maxSpeechDurationS.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="1"
                 min="5"
@@ -1958,6 +2367,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.speechPadMs.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="10"
                 min="0"
@@ -1972,6 +2382,7 @@ export default function SettingsPage({
                 description={t("settingsPage.transcription.vad.fields.samplesOverlap.info")}
               />
               <Input
+                dir="ltr"
                 type="number"
                 step="0.01"
                 min="0"
@@ -2011,29 +2422,54 @@ export default function SettingsPage({
             ) : isLoaded && isSignedIn && user ? (
               <>
                 <SectionHeader title={t("settingsPage.account.title")} />
+                <div className="flex items-center gap-3">
+                  <AccountAvatar
+                    image={user.image}
+                    name={user.name || t("settingsPage.account.user")}
+                  />
+                  <div className="min-w-0">
+                    <p dir="auto" className="truncate text-[13px] font-semibold text-foreground">
+                      {user.name || t("settingsPage.account.user")}
+                    </p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      <bdi dir="ltr">{user.email}</bdi>
+                    </p>
+                  </div>
+                </div>
+                {isOfflineAccount && (
+                  <SettingsPanel>
+                    <SettingsPanelRow>
+                      <SettingsRow
+                        label={t("settingsPage.account.offlineAccount.title")}
+                        description={t("settingsPage.account.offlineAccount.description")}
+                      >
+                        <Badge variant="outline">{t("settingsPage.account.offline")}</Badge>
+                      </SettingsRow>
+                    </SettingsPanelRow>
+                  </SettingsPanel>
+                )}
                 <ProfileSection
                   name={user.name || ""}
+                  readOnly={isOfflineAccount}
                   onSessionRefresh={() => {
                     void refetch();
                   }}
                 />
 
-                <SettingsPanel>
-                  <SettingsPanelRow>
-                    <Button
-                      onClick={handleSignOut}
-                      variant="outline"
-                      disabled={isSigningOut}
-                      size="sm"
-                      className="w-full text-destructive border-destructive/30 hover:bg-destructive/10 hover:border-destructive/50"
-                    >
-                      <LogOut className="mr-1.5 h-3.5 w-3.5" />
-                      {isSigningOut
-                        ? t("settingsPage.account.signOut.signingOut")
-                        : t("settingsPage.account.signOut.signOut")}
-                    </Button>
-                  </SettingsPanelRow>
-                </SettingsPanel>
+                <div className="flex justify-end">
+                  <Button
+                    onClick={requestSignOut}
+                    variant="outline"
+                    disabled={isSigningOut}
+                    size="sm"
+                    className="text-destructive border-destructive/30 hover:bg-destructive/10 hover:border-destructive/50"
+                  >
+                    <LogOut className="me-1.5 h-3.5 w-3.5" />
+                    {isSigningOut
+                      ? t("settingsPage.account.signOut.signingOut")
+                      : t("settingsPage.account.signOut.signOut")}
+                  </Button>
+                </div>
 
                 <SettingsPanel>
                   <SettingsPanelRow>
@@ -2044,11 +2480,11 @@ export default function SettingsPage({
                       <Button
                         onClick={handleDeleteAccount}
                         variant="outline"
-                        disabled={isDeletingAccount}
+                        disabled={isDeletingAccount || isOfflineAccount}
                         size="sm"
                         className="text-destructive border-destructive/30 hover:bg-destructive/10 hover:border-destructive"
                       >
-                        <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                        <Trash2 className="me-1.5 h-3.5 w-3.5" />
                         {isDeletingAccount
                           ? t("settingsPage.account.deleteAccount.deleting")
                           : t("settingsPage.account.deleteAccount.button")}
@@ -2085,8 +2521,8 @@ export default function SettingsPage({
                           {t("settingsPage.account.trialCta.description")}
                         </p>
                       </div>
-                      <Button onClick={startOnboarding} size="sm" className="w-full">
-                        <UserCircle className="mr-1.5 h-3.5 w-3.5" />
+                      <Button onClick={requestSignIn} size="sm" className="w-full">
+                        <UserCircle className="me-1.5 h-3.5 w-3.5" />
                         {t("settingsPage.account.trialCta.button")}
                       </Button>
                     </div>
@@ -2112,6 +2548,14 @@ export default function SettingsPage({
       case "plansBilling":
         return (
           <div className="space-y-5">
+            <header className="space-y-1">
+              <h2 className="text-lg font-medium text-foreground">
+                {t("settingsModal.sections.plansBilling.label")}
+              </h2>
+              <p className="text-sm text-muted-foreground">
+                {t("settingsModal.sections.plansBilling.description")}
+              </p>
+            </header>
             {!AUTH_URL ? (
               <>
                 <SectionHeader
@@ -2129,702 +2573,171 @@ export default function SettingsPage({
                   </SettingsPanelRow>
                 </SettingsPanel>
               </>
+            ) : isLoaded && planView ? (
+              <WorkspaceBillingView
+                view={planView}
+                yearly={yearlyBilling}
+                onYearlyChange={setYearlyBilling}
+                onRefreshEntitlement={usage?.refetch}
+              />
             ) : isLoaded ? (
               <>
-                {isSignedIn && <WorkspaceBillingOverview onRefreshEntitlement={usage?.refetch} />}
-                {isSignedIn ? (
-                  <div className="space-y-5">
-                    <SectionHeader title={t("settingsPage.unifiedBilling.personalPlanTitle")} />
-                    {usage?.status === "error" ? (
-                      <SettingsPanel>
-                        <SettingsPanelRow>
-                          <SettingsRow
-                            label={t("settingsPage.account.planUnavailable.title")}
-                            description={t("settingsPage.account.planUnavailable.description")}
-                          >
-                            <Button
-                              onClick={() => void usage.retry()}
-                              variant="outline"
-                              size="sm"
-                              disabled={usage.isRetrying}
-                            >
-                              {usage.isRetrying ? (
-                                <Loader2 size={14} className="animate-spin" />
-                              ) : (
-                                t("common.retry")
-                              )}
-                            </Button>
-                          </SettingsRow>
-                        </SettingsPanelRow>
-                      </SettingsPanel>
-                    ) : usage?.status !== "success" ? (
-                      <SettingsPanel>
-                        <SettingsPanelRow>
-                          <div className="flex items-center justify-between">
-                            <Skeleton className="h-4 w-24" />
-                            <Skeleton className="h-5 w-16 rounded-full" />
-                          </div>
-                        </SettingsPanelRow>
-                        <SettingsPanelRow>
-                          <div className="space-y-2">
-                            <Skeleton className="h-3 w-48" />
-                            <Skeleton className="h-8 w-full rounded" />
-                          </div>
-                        </SettingsPanelRow>
-                      </SettingsPanel>
-                    ) : (
-                      <SettingsPanel>
-                        {usage.isPastDue && (
-                          <SettingsPanelRow>
-                            <Alert
-                              variant="warning"
-                              className="dark:bg-amber-950/50 dark:border-amber-800 dark:text-amber-200 dark:[&>svg]:text-amber-400"
-                            >
-                              <AlertTriangle className="h-4 w-4" />
-                              <AlertTitle>{t("settingsPage.account.pastDue.title")}</AlertTitle>
-                              <AlertDescription>
-                                {t("settingsPage.account.pastDue.description")}
-                              </AlertDescription>
-                            </Alert>
-                          </SettingsPanelRow>
-                        )}
-
-                        <SettingsPanelRow>
-                          <SettingsRow
-                            label={
-                              usage.isTrial
-                                ? t("settingsPage.account.planLabels.trial")
-                                : usage.isPastDue
-                                  ? t("settingsPage.account.planLabels.free")
-                                  : usage.isPersonallySubscribed
-                                    ? usage.plan === "business"
-                                      ? t("settingsPage.account.planLabels.business")
-                                      : t("settingsPage.account.planLabels.pro")
-                                    : (coveringPlanLabel ??
-                                      t("settingsPage.account.planLabels.free"))
-                            }
-                            description={
-                              usage.isTrial
-                                ? t("settingsPage.account.planDescriptions.trial", {
-                                    days: usage.trialDaysLeft,
-                                  })
-                                : usage.isPastDue
-                                  ? t("settingsPage.account.planDescriptions.pastDue", {
-                                      used: usage.wordsUsed.toLocaleString(i18n.language),
-                                      limit: usage.limit.toLocaleString(i18n.language),
-                                    })
-                                  : usage.isPersonallySubscribed
-                                    ? usage.currentPeriodEnd
-                                      ? t("settingsPage.account.planDescriptions.nextBilling", {
-                                          date: new Date(usage.currentPeriodEnd).toLocaleDateString(
-                                            i18n.language,
-                                            { month: "short", day: "numeric", year: "numeric" }
-                                          ),
-                                        })
-                                      : t("settingsPage.account.planDescriptions.unlimited")
-                                    : coveringWorkspaceNames.length > 0
-                                      ? t("settingsPage.unifiedBilling.providedBy", {
-                                          workspaces: coveringWorkspaceNames.join(", "),
-                                        })
-                                      : // usage.limit is -1 once subscribed, which the
-                                        // free-usage copy would print as "-1 words".
-                                        isWorkspaceCovered
-                                        ? t("settingsPage.account.planDescriptions.unlimited")
-                                        : t("settingsPage.account.planDescriptions.freeUsage", {
-                                            used: usage.wordsUsed.toLocaleString(i18n.language),
-                                            limit: usage.limit.toLocaleString(i18n.language),
-                                          })
-                            }
-                          >
-                            {usage.isTrial ? (
-                              <Badge variant="info">{t("settingsPage.account.badges.trial")}</Badge>
-                            ) : usage.isPastDue ? (
-                              <Badge variant="destructive">
-                                {t("settingsPage.account.badges.pastDue")}
-                              </Badge>
-                            ) : usage.isPersonallySubscribed ? (
-                              <Badge variant="success">
-                                {usage.plan === "business"
-                                  ? t("settingsPage.account.badges.business")
-                                  : t("settingsPage.account.badges.pro")}
-                              </Badge>
-                            ) : coveringPlanLabel ? (
-                              <Badge variant="success">{coveringPlanLabel}</Badge>
-                            ) : usage.isOverLimit ? (
-                              <Badge variant="warning">
-                                {t("settingsPage.account.badges.limitReached")}
-                              </Badge>
-                            ) : (
-                              <Badge variant="outline">
-                                {t("settingsPage.account.badges.free")}
-                              </Badge>
-                            )}
-                          </SettingsRow>
-                        </SettingsPanelRow>
-
-                        {!usage.isSubscribed && !usage.isTrial && (
-                          <SettingsPanelRow>
-                            <div className="space-y-1.5">
-                              <Progress
-                                value={
-                                  usage.limit > 0
-                                    ? Math.min(100, (usage.wordsUsed / usage.limit) * 100)
-                                    : 0
-                                }
+                {isSignedIn && (
+                  <PlansBillingPicker
+                    request={billingRequest}
+                    onChange={onBillingRequestChange ?? noop}
+                    personalPlanLabel={
+                      personalState.kind === "ready" && personalState.tier
+                        ? t(`settingsPage.account.planLabels.${personalState.tier}`)
+                        : null
+                    }
+                  />
+                )}
+                {isSignedIn && billingView.kind !== "personal" ? (
+                  <WorkspaceBillingView
+                    view={billingView}
+                    yearly={yearlyBilling}
+                    onYearlyChange={setYearlyBilling}
+                    onViewPersonal={() => onBillingRequestChange?.(PERSONAL_BILLING_REQUEST)}
+                    onRefreshEntitlement={usage?.refetch}
+                  />
+                ) : (
+                  <>
+                    <PersonalPlanView
+                      state={personalState}
+                      onAction={handlePersonalAction}
+                      busyAction={busyAction}
+                      formatDate={formatPersonalBillingDate}
+                      creatorLink={showCreatorLink && <CreatorLinkField />}
+                      grid={
+                        <PlansGrid
+                          isSignedIn={isSignedIn}
+                          onSignIn={requestSignIn}
+                          yearly={yearlyBilling}
+                          onYearlyChange={setYearlyBilling}
+                          pro={proCardAction}
+                          business={businessTile}
+                          businessDowngrade={businessAction}
+                          onBusinessAction={(action) =>
+                            runBusinessTileAction(action, personalHandlers)
+                          }
+                          enterprise={{
+                            action: enterpriseTile,
+                            manage: enterpriseAction,
+                            entitled: workspacePlans.has("enterprise"),
+                          }}
+                          onEnterprise={(action) =>
+                            runEnterpriseTileAction(action, personalHandlers)
+                          }
+                          onRefreshEntitlement={usage?.refetch}
+                          columns={isCompact ? 2 : 3}
+                        />
+                      }
+                    />
+                    <Dialog
+                      open={!!switchPreview}
+                      onOpenChange={(open) => !open && setSwitchPreview(null)}
+                    >
+                      <DialogContent className="sm:max-w-90">
+                        <DialogHeader>
+                          <DialogTitle>
+                            {t("settingsPage.account.pricing.confirmSwitch.title")}
+                          </DialogTitle>
+                          <DialogDescription>
+                            {switchPreview &&
+                              t("settingsPage.account.pricing.confirmSwitch.description", {
+                                plan: switchPreview.tier === "pro" ? "Pro" : "Business",
+                                interval:
+                                  switchPreview.plan === "annual"
+                                    ? t("settingsPage.account.pricing.confirmSwitch.yearly")
+                                    : t("settingsPage.account.pricing.confirmSwitch.monthly"),
+                              })}
+                          </DialogDescription>
+                        </DialogHeader>
+                        {switchPreview && (
+                          <div className="rounded-lg border border-border/70 dark:border-border-subtle/60 overflow-hidden">
+                            <div className="flex justify-between items-center px-3 py-2.5 bg-muted/40 dark:bg-surface-2/50">
+                              <span className="text-xs text-muted-foreground">
+                                {switchPreview.immediateAmount < 0
+                                  ? t("settingsPage.account.pricing.confirmSwitch.accountCredit")
+                                  : t("settingsPage.account.pricing.confirmSwitch.chargeToday")}
+                              </span>
+                              <span
                                 className={cn(
-                                  "h-1.5",
-                                  usage.isOverLimit
-                                    ? "[&>div]:bg-destructive"
-                                    : usage.isApproachingLimit
-                                      ? "[&>div]:bg-warning"
-                                      : "[&>div]:bg-primary"
+                                  "text-sm font-semibold",
+                                  switchPreview.immediateAmount < 0
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : "text-foreground"
                                 )}
-                              />
-                              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                                <span className="tabular-nums">
-                                  {usage.wordsUsed.toLocaleString(i18n.language)} /{" "}
-                                  {usage.limit.toLocaleString(i18n.language)}
-                                </span>
-                                {usage.isApproachingLimit && (
-                                  <span className="text-warning">
-                                    {t("settingsPage.account.wordsRemaining", {
-                                      remaining: usage.wordsRemaining.toLocaleString(i18n.language),
-                                    })}
-                                  </span>
+                              >
+                                {formatAmount(
+                                  Math.abs(switchPreview.immediateAmount),
+                                  switchPreview.currency
                                 )}
-                                {!usage.isApproachingLimit && !usage.isOverLimit && (
-                                  <span>{t("settingsPage.account.rollingWeeklyLimit")}</span>
-                                )}
-                              </div>
+                              </span>
                             </div>
-                          </SettingsPanelRow>
-                        )}
-
-                        <SettingsPanelRow>
-                          {usage.isPastDue ? (
-                            <Button
-                              onClick={() => void openBillingPortal()}
-                              disabled={isOpeningBilling}
-                              size="sm"
-                              className="w-full"
-                            >
-                              {isOpeningBilling ? (
-                                <>
-                                  <Loader2 size={14} className="animate-spin" />
-                                  {t("settingsPage.account.billing.opening")}
-                                </>
-                              ) : (
-                                t("settingsPage.account.billing.updatePaymentMethod")
+                            <div className="divide-y divide-border/60">
+                              <div className="flex justify-between items-center px-3 py-2">
+                                <span className="text-xs text-muted-foreground">
+                                  {t("settingsPage.account.pricing.confirmSwitch.newPrice")}
+                                </span>
+                                <span className="text-xs font-medium text-foreground">
+                                  {formatAmount(
+                                    switchPreview.newPriceAmount,
+                                    switchPreview.currency
+                                  )}
+                                  /
+                                  {switchPreview.newInterval === "year"
+                                    ? t("settingsPage.account.pricing.confirmSwitch.yr")
+                                    : t("settingsPage.account.pricing.confirmSwitch.mo")}
+                                </span>
+                              </div>
+                              {switchPreview.nextBillingDate && (
+                                <div className="flex justify-between items-center px-3 py-2">
+                                  <span className="text-xs text-muted-foreground">
+                                    {t("settingsPage.account.pricing.confirmSwitch.nextBilling")}
+                                  </span>
+                                  <span className="text-xs font-medium text-foreground">
+                                    {new Date(switchPreview.nextBillingDate).toLocaleDateString()}
+                                  </span>
+                                </div>
                               )}
-                            </Button>
-                          ) : usage.isPersonallySubscribed && !usage.isTrial ? (
-                            <Button
-                              onClick={() => void openBillingPortal()}
-                              variant="outline"
-                              size="sm"
-                              className="w-full"
-                              disabled={isOpeningBilling}
-                            >
-                              {isOpeningBilling
-                                ? t("settingsPage.account.billing.opening")
-                                : t("settingsPage.account.billing.manageBilling")}
-                            </Button>
-                          ) : isWorkspaceCovered ? null : (
-                            <Button
-                              onClick={async () => {
-                                setCheckoutTier("plan-upgrade");
-                                const result = await usage.openCheckout({
-                                  plan: billingState.pro ? "annual" : "monthly",
-                                  tier: "pro",
-                                });
-                                setCheckoutTier(null);
-                                if (!result.success) {
-                                  toast({
-                                    title: t("settingsPage.account.checkout.couldNotOpenTitle"),
-                                    description: t(
-                                      "settingsPage.account.checkout.couldNotOpenDescription"
-                                    ),
-                                    variant: "destructive",
-                                  });
-                                }
-                              }}
-                              size="sm"
-                              className="w-full"
-                              disabled={checkoutTier === "plan-upgrade"}
-                            >
-                              {checkoutTier === "plan-upgrade"
-                                ? t("settingsPage.account.checkout.opening")
-                                : t("settingsPage.account.checkout.upgradeToPro")}
-                            </Button>
-                          )}
-                        </SettingsPanelRow>
-                      </SettingsPanel>
-                    )}
-                  </div>
-                ) : null}
-
-                <div className="space-y-5">
-                  <SectionHeader title={t("settingsPage.account.pricing.title")} />
-                  <div className={`grid gap-1.5 ${isCompact ? "grid-cols-2" : "grid-cols-4"}`}>
-                    <div
-                      className={cn(
-                        "rounded-md p-2.5 flex flex-col",
-                        planStateKnown &&
-                          !usage?.isPersonallySubscribed &&
-                          !usage?.isTrial &&
-                          !isWorkspaceCovered
-                          ? "border-2 border-primary/30 bg-primary/3 dark:border-primary/20 dark:bg-primary/5"
-                          : "border border-border/50 dark:border-border-subtle/60 bg-card/30 dark:bg-surface-2/30"
-                      )}
-                    >
-                      <p className="text-xs font-semibold text-foreground">
-                        {t("settingsPage.account.pricing.free.name")}
-                      </p>
-                      <div className="flex items-baseline gap-0.5 mt-0.5">
-                        <span className="text-lg font-bold text-foreground">
-                          {t("settingsPage.account.pricing.free.price")}
-                        </span>
-                        <span className="text-[9px] text-muted-foreground">
-                          / {t("settingsPage.account.pricing.free.period")}
-                        </span>
-                      </div>
-                      <ul className="space-y-0.5 mt-2 flex-1">
-                        {(
-                          t("settingsPage.account.pricing.free.features", {
-                            returnObjects: true,
-                          }) as string[]
-                        ).map((feature, i) =>
-                          feature.startsWith("## ") ? (
-                            <li
-                              key={i}
-                              className={`text-[8px] font-semibold uppercase tracking-wide text-muted-foreground/60 ${i > 0 ? "pt-1.5" : ""}`}
-                            >
-                              {feature.slice(3)}
-                            </li>
-                          ) : (
-                            <li
-                              key={i}
-                              className="flex items-start gap-1 text-[10px] text-muted-foreground leading-tight"
-                            >
-                              <Check size={9} className="mt-[2px] text-primary/70 shrink-0" />
-                              {feature}
-                            </li>
-                          )
+                            </div>
+                          </div>
                         )}
-                      </ul>
-                      {!isSignedIn ? (
-                        <Button
-                          onClick={startOnboarding}
-                          variant="outline"
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                        >
-                          {t("settingsPage.account.signedOutPlans.button")}
-                        </Button>
-                      ) : usage?.isPersonallySubscribed && !usage?.isTrial ? (
-                        <Button
-                          onClick={() => void openBillingPortal()}
-                          variant="outline"
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                          disabled={isOpeningBilling}
-                        >
-                          {isOpeningBilling
-                            ? t("settingsPage.account.billing.opening")
-                            : t("settingsPage.account.pricing.downgrade")}
-                        </Button>
-                      ) : planStateKnown && !isWorkspaceCovered ? (
-                        <div className="mt-2 text-center">
-                          <span className="text-[9px] font-medium text-primary/70">
-                            {t("settingsPage.account.pricing.currentPlan")}
-                          </span>
-                        </div>
-                      ) : null}
-                    </div>
-
-                    <div
-                      className={cn(
-                        "rounded-md border-2 p-2.5 flex flex-col",
-                        usage?.isPersonallySubscribed && usage?.plan === "pro"
-                          ? "border-primary/40 bg-primary/5 dark:border-primary/30 dark:bg-primary/8"
-                          : "border-primary/20 bg-primary/2 dark:border-primary/15 dark:bg-primary/3"
-                      )}
-                    >
-                      <p className="text-xs font-semibold text-foreground">
-                        {t("settingsPage.account.pricing.pro.name")}
-                      </p>
-                      <button
-                        onClick={() => setBillingState((prev) => ({ ...prev, pro: !prev.pro }))}
-                        role="switch"
-                        aria-checked={billingState.pro}
-                        className="flex items-center gap-1.5 mt-1"
-                      >
-                        <div
-                          className={`relative w-7 h-4 rounded-full transition-colors ${billingState.pro ? "bg-primary" : "bg-muted"}`}
-                        >
-                          <div
-                            className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform ${billingState.pro ? "translate-x-3" : ""}`}
-                          />
-                        </div>
-                        <span className="text-[9px] text-muted-foreground">
-                          {t("settingsPage.account.pricing.billedYearly")}
-                        </span>
-                      </button>
-                      <div className="flex items-baseline gap-0.5 mt-1">
-                        <span className="text-lg font-bold text-foreground">
-                          {billingState.pro
-                            ? t("settingsPage.account.pricing.pro.annualEquivalent")
-                            : t("settingsPage.account.pricing.pro.monthlyPrice")}
-                        </span>
-                        <span className="text-[9px] text-muted-foreground">
-                          {t("settingsPage.account.pricing.pro.monthlyPeriod")}
-                        </span>
-                      </div>
-                      <p className="text-[9px] text-muted-foreground/70 mt-1.5">
-                        {t("settingsPage.account.pricing.pro.includesPrefix")}
-                      </p>
-                      <ul className="space-y-0.5 mt-1 flex-1">
-                        {(
-                          t("settingsPage.account.pricing.pro.features", {
-                            returnObjects: true,
-                          }) as string[]
-                        ).map((feature, i) => (
-                          <li
-                            key={i}
-                            className="flex items-start gap-1 text-[10px] text-muted-foreground leading-tight"
-                          >
-                            <Check size={9} className="mt-[2px] text-primary shrink-0" />
-                            {feature}
-                          </li>
-                        ))}
-                      </ul>
-                      {proCardCta === "currentPlan" ? (
-                        <div className="mt-2 text-center">
-                          <span className="text-[9px] font-medium text-primary">
-                            {t("settingsPage.account.pricing.currentPlan")}
-                          </span>
-                        </div>
-                      ) : proCardCta === "downgradeToPro" ? (
-                        <Button
-                          onClick={() =>
-                            handleSwitchPlan(billingState.pro ? "annual" : "monthly", "pro")
-                          }
-                          disabled={previewLoading || usage.checkoutLoading}
-                          variant="outline"
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                        >
-                          {previewLoading ? (
-                            <Loader2 size={10} className="animate-spin" />
-                          ) : (
-                            t("settingsPage.account.pricing.downgrade")
-                          )}
-                        </Button>
-                      ) : proCardCta === "signUp" ? (
-                        <Button
-                          onClick={startOnboarding}
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                        >
-                          {t("settingsPage.account.pricing.pro.cta")}
-                        </Button>
-                      ) : proCardCta === "coveredByWorkspace" ? (
-                        <div className="mt-2 text-center">
-                          <span className="text-[9px] font-medium text-primary">
-                            {t("settingsPage.account.pricing.coveredByWorkspace")}
-                          </span>
-                        </div>
-                      ) : proCardCta === "checkout" ? (
-                        <Button
-                          onClick={() =>
-                            handleCheckout(billingState.pro ? "annual" : "monthly", "pro")
-                          }
-                          disabled={checkoutTier === "pro"}
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                        >
-                          {checkoutTier === "pro" ? (
-                            <Loader2 size={10} className="animate-spin" />
-                          ) : (
-                            t("settingsPage.account.pricing.pro.cta")
-                          )}
-                        </Button>
-                      ) : null}
-                    </div>
-
-                    <div className="rounded-md border-2 border-primary/50 bg-primary/8 dark:border-primary/40 dark:bg-primary/10 p-2.5 flex flex-col relative">
-                      <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 bg-primary text-primary-foreground text-[8px] font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap shadow-sm">
-                        {t("settingsPage.account.pricing.business.badge")}
-                      </span>
-                      <p className="text-xs font-semibold text-foreground">
-                        {t("settingsPage.account.pricing.business.name")}
-                      </p>
-                      <button
-                        onClick={() =>
-                          setBillingState((prev) => ({ ...prev, business: !prev.business }))
-                        }
-                        role="switch"
-                        aria-checked={billingState.business}
-                        className="flex items-center gap-1.5 mt-1"
-                      >
-                        <div
-                          className={`relative w-7 h-4 rounded-full transition-colors ${billingState.business ? "bg-primary" : "bg-muted"}`}
-                        >
-                          <div
-                            className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform ${billingState.business ? "translate-x-3" : ""}`}
-                          />
-                        </div>
-                        <span className="text-[9px] text-muted-foreground">
-                          {t("settingsPage.account.pricing.billedYearly")}
-                        </span>
-                      </button>
-                      <div className="flex items-baseline gap-0.5 mt-1">
-                        <span className="text-lg font-bold text-foreground">
-                          {billingState.business
-                            ? t("settingsPage.account.pricing.business.annualEquivalent")
-                            : t("settingsPage.account.pricing.business.monthlyPrice")}
-                        </span>
-                        <span className="text-[9px] text-muted-foreground">
-                          {t("settingsPage.account.pricing.business.monthlyPeriod")}
-                        </span>
-                      </div>
-                      <p className="text-[9px] text-muted-foreground/70 mt-1.5">
-                        {t("settingsPage.account.pricing.business.includesPrefix")}
-                      </p>
-                      <ul className="space-y-0.5 mt-1 flex-1">
-                        {(
-                          t("settingsPage.account.pricing.business.features", {
-                            returnObjects: true,
-                          }) as string[]
-                        ).map((feature, i) => (
-                          <li
-                            key={i}
-                            className="flex items-start gap-1 text-[10px] text-muted-foreground leading-tight"
-                          >
-                            <Check size={9} className="mt-[2px] text-primary shrink-0" />
-                            {feature}
-                          </li>
-                        ))}
-                      </ul>
-                      {!isSignedIn ? (
-                        <Button
-                          onClick={startOnboarding}
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                        >
-                          {t("settingsPage.account.pricing.business.cta")}
-                        </Button>
-                      ) : (
-                        <div className="mt-2 text-center">
-                          <span className="text-[9px] font-medium text-primary">
-                            {t("settingsPage.unifiedBilling.businessWorkspaceOnly")}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="rounded-md border border-border/50 dark:border-border-subtle/60 bg-card/30 dark:bg-surface-2/30 p-2.5 flex flex-col">
-                      <p className="text-xs font-semibold text-foreground">
-                        {t("settingsPage.account.pricing.enterprise.name")}
-                      </p>
-                      <p className="text-[9px] text-muted-foreground mt-1">
-                        {t("settingsPage.account.pricing.enterprise.subtitle")}
-                      </p>
-                      <div className="flex items-baseline gap-0.5 mt-1">
-                        <span className="text-lg font-bold text-foreground">
-                          {t("settingsPage.account.pricing.enterprise.price")}
-                        </span>
-                      </div>
-                      <p className="text-[9px] text-muted-foreground/70 mt-1.5">
-                        {t("settingsPage.account.pricing.enterprise.includesPrefix")}
-                      </p>
-                      <ul className="space-y-0.5 mt-1 flex-1">
-                        {(
-                          t("settingsPage.account.pricing.enterprise.features", {
-                            returnObjects: true,
-                          }) as string[]
-                        ).map((feature, i) => (
-                          <li
-                            key={i}
-                            className="flex items-start gap-1 text-[10px] text-muted-foreground leading-tight"
-                          >
-                            <Check
-                              size={9}
-                              className="mt-[2px] text-purple-500 dark:text-purple-400 shrink-0"
-                            />
-                            {feature}
-                          </li>
-                        ))}
-                      </ul>
-                      {isSignedIn && enterpriseCta.action !== "contactSales" ? (
-                        <div className="mt-2 space-y-1">
-                          <Button
-                            size="sm"
-                            className="w-full h-6 text-[10px]"
-                            onClick={() => {
-                              if (enterpriseCta.action === "openDialog") {
-                                setEnterpriseCheckoutOpen(true);
-                              } else {
-                                setEnterpriseWorkspaceCreateOpen(true);
-                              }
-                            }}
-                          >
-                            {t("settingsPage.account.pricing.enterprise.upgradeCta")}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="w-full h-6 text-[10px] text-muted-foreground"
-                            onClick={() =>
-                              window.electronAPI?.openExternal?.(
-                                "https://openwhispr.com/contact-sales"
-                              )
-                            }
-                          >
-                            <Mail size={10} />
-                            {t("settingsPage.account.pricing.enterprise.cta")}
-                          </Button>
-                        </div>
-                      ) : isSignedIn ? (
-                        <div className="mt-2 space-y-1">
+                        <DialogFooter>
                           <Button
                             variant="outline"
                             size="sm"
-                            className="w-full h-6 text-[10px]"
-                            onClick={() =>
-                              window.electronAPI?.openExternal?.(
-                                "https://openwhispr.com/contact-sales"
-                              )
-                            }
+                            onClick={() => setSwitchPreview(null)}
                           >
-                            <Mail size={10} />
-                            {t("settingsPage.account.pricing.enterprise.cta")}
+                            {t("settingsPage.account.pricing.confirmSwitch.cancel")}
                           </Button>
-                          {enterpriseCta.action === "contactSales" && enterpriseCta.ownerName && (
-                            <p className="text-[10px] text-muted-foreground text-center">
-                              {t("settingsPage.account.pricing.enterprise.askOwner", {
-                                name: enterpriseCta.ownerName,
-                              })}
-                            </p>
-                          )}
-                        </div>
-                      ) : (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="mt-2 w-full h-6 text-[10px]"
-                          onClick={() =>
-                            window.electronAPI?.openExternal?.(
-                              "https://openwhispr.com/contact-sales"
-                            )
-                          }
-                        >
-                          <Mail size={10} />
-                          {t("settingsPage.account.pricing.enterprise.cta")}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-
-                  <Dialog
-                    open={!!switchPreview}
-                    onOpenChange={(open) => !open && setSwitchPreview(null)}
-                  >
-                    <DialogContent className="sm:max-w-90">
-                      <DialogHeader>
-                        <DialogTitle>
-                          {t("settingsPage.account.pricing.confirmSwitch.title")}
-                        </DialogTitle>
-                        <DialogDescription>
-                          {switchPreview &&
-                            t("settingsPage.account.pricing.confirmSwitch.description", {
-                              plan: switchPreview.tier === "pro" ? "Pro" : "Business",
-                              interval:
-                                switchPreview.plan === "annual"
-                                  ? t("settingsPage.account.pricing.confirmSwitch.yearly")
-                                  : t("settingsPage.account.pricing.confirmSwitch.monthly"),
-                            })}
-                        </DialogDescription>
-                      </DialogHeader>
-                      {switchPreview && (
-                        <div className="rounded-lg border border-border/50 dark:border-border-subtle/60 overflow-hidden">
-                          <div className="flex justify-between items-center px-3 py-2.5 bg-muted/40 dark:bg-surface-2/50">
-                            <span className="text-xs text-muted-foreground">
-                              {switchPreview.immediateAmount < 0
-                                ? t("settingsPage.account.pricing.confirmSwitch.accountCredit")
-                                : t("settingsPage.account.pricing.confirmSwitch.chargeToday")}
-                            </span>
-                            <span
-                              className={cn(
-                                "text-sm font-semibold",
-                                switchPreview.immediateAmount < 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-foreground"
-                              )}
-                            >
-                              {formatAmount(
-                                Math.abs(switchPreview.immediateAmount),
-                                switchPreview.currency
-                              )}
-                            </span>
-                          </div>
-                          <div className="divide-y divide-border/40">
-                            <div className="flex justify-between items-center px-3 py-2">
-                              <span className="text-xs text-muted-foreground">
-                                {t("settingsPage.account.pricing.confirmSwitch.newPrice")}
-                              </span>
-                              <span className="text-xs font-medium text-foreground">
-                                {formatAmount(switchPreview.newPriceAmount, switchPreview.currency)}
-                                /
-                                {switchPreview.newInterval === "year"
-                                  ? t("settingsPage.account.pricing.confirmSwitch.yr")
-                                  : t("settingsPage.account.pricing.confirmSwitch.mo")}
-                              </span>
-                            </div>
-                            {switchPreview.nextBillingDate && (
-                              <div className="flex justify-between items-center px-3 py-2">
-                                <span className="text-xs text-muted-foreground">
-                                  {t("settingsPage.account.pricing.confirmSwitch.nextBilling")}
-                                </span>
-                                <span className="text-xs font-medium text-foreground">
-                                  {new Date(switchPreview.nextBillingDate).toLocaleDateString()}
-                                </span>
-                              </div>
+                          <Button
+                            size="sm"
+                            onClick={confirmSwitchPlan}
+                            disabled={usage?.checkoutLoading}
+                          >
+                            {usage?.checkoutLoading ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : (
+                              t("settingsPage.account.pricing.confirmSwitch.confirm")
                             )}
-                          </div>
-                        </div>
-                      )}
-                      <DialogFooter>
-                        <Button variant="outline" size="sm" onClick={() => setSwitchPreview(null)}>
-                          {t("settingsPage.account.pricing.confirmSwitch.cancel")}
-                        </Button>
-                        <Button
-                          size="sm"
-                          onClick={confirmSwitchPlan}
-                          disabled={usage?.checkoutLoading}
-                        >
-                          {usage?.checkoutLoading ? (
-                            <Loader2 size={14} className="animate-spin" />
-                          ) : (
-                            t("settingsPage.account.pricing.confirmSwitch.confirm")
-                          )}
-                        </Button>
-                      </DialogFooter>
-                    </DialogContent>
-                  </Dialog>
+                          </Button>
+                        </DialogFooter>
+                      </DialogContent>
+                    </Dialog>
+                  </>
+                )}
 
-                  <EnterpriseCheckoutDialog
-                    open={enterpriseCheckoutOpen}
-                    onOpenChange={setEnterpriseCheckoutOpen}
-                    workspaces={billingWorkspaces}
-                    onRefreshEntitlement={usage?.refetch}
-                  />
-                  <CreateWorkspaceDialog
-                    open={enterpriseWorkspaceCreateOpen}
-                    onOpenChange={setEnterpriseWorkspaceCreateOpen}
-                    onCreated={() => setEnterpriseCheckoutOpen(true)}
-                  />
-                </div>
+                {/* Outside the view switch, so a new workspace's view can replace the grid. */}
+                <CreateWorkspaceDialog
+                  open={createWorkspaceOpen}
+                  onOpenChange={setCreateWorkspaceOpen}
+                  onCreated={(workspaceId) =>
+                    onBillingRequestChange?.({ kind: "workspace", workspaceId })
+                  }
+                />
               </>
             ) : (
               <>
@@ -2842,8 +2755,29 @@ export default function SettingsPage({
           </div>
         );
 
-      case "workspace":
-        return <WorkspaceSection initialSubTab={initialSubTab} />;
+      case "workspaceGeneral":
+        return <WorkspaceGeneralSection onNavigateToSection={onNavigateToSection} />;
+
+      case "workspacePeople":
+        return (
+          <WorkspacePeopleSection initialSubTab={initialSubTab} onOpenTeamspace={onOpenTeamspace} />
+        );
+
+      case "workspaceTeamspaces":
+        return <WorkspaceTeamspacesSection onOpenTeamspace={onOpenTeamspace} />;
+
+      case "workspaceDeveloper":
+        return <WorkspaceDeveloperSection />;
+
+      case "help":
+        return <HelpSection />;
+
+      case "toneStyle":
+        return (
+          <ToneStyleSection
+            onOpenCleanupSettings={() => onNavigateToSection?.("llms", "dictationCleanup")}
+          />
+        );
 
       case "general":
         return (
@@ -2962,6 +2896,46 @@ export default function SettingsPage({
                     />
                   </SettingsRow>
                 </SettingsPanelRow>
+                {meetingDetectionIgnoredApps.length > 0 && (
+                  // Dimmed like the toggles above while detection is off, but
+                  // Stop ignoring stays usable so the list can still be tidied.
+                  <SettingsPanelRow
+                    className={notificationsEnabled && notifyMeetingDetection ? "" : "opacity-60"}
+                  >
+                    <p className="text-xs font-medium text-foreground">
+                      {t("settingsPage.general.notifications.ignoredApps")}
+                    </p>
+                    <p className="text-xs text-muted-foreground/80 mt-0.5 leading-relaxed">
+                      {t("settingsPage.general.notifications.ignoredAppsDescription")}
+                    </p>
+                    <ul className="mt-2 space-y-1">
+                      {meetingDetectionIgnoredApps.map((app) => (
+                        <li key={app.id} className="flex items-center justify-between gap-3">
+                          <span
+                            className="min-w-0 truncate text-xs text-foreground"
+                            title={app.name}
+                          >
+                            {app.name}
+                          </span>
+                          <Button
+                            onClick={() =>
+                              setMeetingDetectionIgnoredApps(
+                                meetingDetectionIgnoredApps.filter(
+                                  (ignored) => ignored.id !== app.id
+                                )
+                              )
+                            }
+                            variant="ghost"
+                            size="sm"
+                            className="shrink-0 text-foreground/70 hover:text-foreground"
+                          >
+                            {t("settingsPage.general.notifications.stopIgnoringApp")}
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  </SettingsPanelRow>
+                )}
                 <SettingsPanelRow>
                   <SettingsRow
                     label={t("settingsPage.general.notifications.calendarReminders")}
@@ -2972,18 +2946,6 @@ export default function SettingsPage({
                     <Toggle
                       checked={notifyCalendarReminders}
                       onChange={setNotifyCalendarReminders}
-                      disabled={!notificationsEnabled}
-                    />
-                  </SettingsRow>
-                </SettingsPanelRow>
-                <SettingsPanelRow>
-                  <SettingsRow
-                    label={t("settingsPage.general.notifications.updates")}
-                    description={t("settingsPage.general.notifications.updatesDescription")}
-                  >
-                    <Toggle
-                      checked={notifyUpdates}
-                      onChange={setNotifyUpdates}
                       disabled={!notificationsEnabled}
                     />
                   </SettingsRow>
@@ -3034,7 +2996,11 @@ export default function SettingsPage({
                     <SettingsPanelRow>
                       <SettingsRow
                         label={t("settings.noteFiles.path")}
-                        description={noteFilesPath || noteFilesDefaultPath || "..."}
+                        description={
+                          <span dir="ltr" className="block break-all">
+                            {noteFilesPath || noteFilesDefaultPath || "..."}
+                          </span>
+                        }
                       >
                         <Button
                           variant="outline"
@@ -3101,7 +3067,7 @@ export default function SettingsPage({
                           e.target.value as "bottom-right" | "center" | "bottom-left"
                         )
                       }
-                      className="h-7 rounded border border-border/70 bg-surface-1/80 px-2.5 text-xs font-medium text-foreground shadow-sm backdrop-blur-sm hover:border-border-hover hover:bg-surface-2/70 focus:outline-none focus:ring-2 focus:ring-ring/30 focus:ring-offset-1 transition-colors duration-200"
+                      className="h-7 rounded border border-border/70 bg-surface-1/80 px-2.5 text-xs font-medium text-foreground shadow-sm hover:border-border-hover hover:bg-surface-2/70 focus:outline-none focus:ring-2 focus:ring-ring/30 focus:ring-offset-1 transition-colors duration-200"
                     >
                       <option value="bottom-right">
                         {t("settingsPage.general.floatingIcon.bottomRight")}
@@ -3305,7 +3271,7 @@ export default function SettingsPage({
                       key: "hasWtype",
                       label: "wtype",
                       ok: ydotoolStatus.hasWtype,
-                      required: ydotoolStatus.isWlroots,
+                      required: ydotoolStatus.isWlroots || ydotoolStatus.isCosmic,
                       desc: t("settingsPage.general.waylandPaste.wtypeDesc"),
                       steps: [
                         {
@@ -3603,24 +3569,21 @@ EOF`,
                     },
                   ];
 
-                  if (ydotoolStatus.isKde) {
+                  if (ydotoolStatus.requiresWlCopy || ydotoolStatus.isKde) {
                     checks.push({
-                      key: "hasXclip",
-                      label: "xclip",
-                      ok: ydotoolStatus.hasXclip || ydotoolStatus.hasXsel || false,
-                      required: true,
-                      desc: t("settingsPage.general.waylandPaste.xclipDesc", {
-                        defaultValue: "Clipboard tool for KDE Wayland paste (xclip or xsel)",
-                      }),
+                      key: "hasWlCopy",
+                      label: "wl-copy",
+                      ok: ydotoolStatus.hasWlCopy,
+                      required: ydotoolStatus.requiresWlCopy || ydotoolStatus.isKde,
+                      desc: t("settingsPage.general.waylandPaste.wlCopyDesc"),
                       steps: [
                         {
-                          title: t("settingsPage.general.waylandPaste.guide.xclip.step1Title", {
-                            defaultValue: "Install xclip",
-                          }),
-                          cmds: [
-                            { cmd: "sudo dnf install xclip  # Fedora" },
-                            { cmd: "sudo apt install xclip  # Debian/Ubuntu" },
-                          ],
+                          title: t("settingsPage.general.waylandPaste.guide.wlCopy.step1Title"),
+                          cmds: getLinuxPasteInstallCommands(t, "wl-clipboard"),
+                        },
+                        {
+                          title: t("settingsPage.general.waylandPaste.guide.wlCopy.step2Title"),
+                          cmds: [{ cmd: "which wl-copy" }],
                         },
                       ],
                     });
@@ -3666,7 +3629,7 @@ EOF`,
                                     )}
                                     <div className="flex-1 min-w-0">
                                       <span className="text-sm font-medium">{item.label}</span>
-                                      <span className="text-xs text-muted-foreground ml-2">
+                                      <span className="text-xs text-muted-foreground ms-2">
                                         {item.desc}
                                       </span>
                                       {item.note && (
@@ -3742,7 +3705,10 @@ EOF`,
                                                   </p>
                                                 )}
                                                 <div className="flex items-start gap-1.5">
-                                                  <pre className="flex-1 text-[11px] bg-muted/60 rounded-md px-3 py-2 font-mono whitespace-pre-wrap break-all select-all overflow-x-auto">
+                                                  <pre
+                                                    dir="ltr"
+                                                    className="flex-1 text-[11px] bg-muted/60 rounded-md px-3 py-2 font-mono whitespace-pre-wrap break-all select-all overflow-x-auto"
+                                                  >
                                                     {c.cmd}
                                                   </pre>
                                                   <button
@@ -3789,9 +3755,12 @@ EOF`,
                   {t("settingsPage.general.hotkey.hyprlandConfigWriteWarningTitle")}
                 </AlertTitle>
                 <AlertDescription>
-                  {t("settingsPage.general.hotkey.hyprlandConfigWriteWarningDescription", {
-                    path: hyprlandConfigStatus.path,
-                  })}
+                  <BidiInterpolatedText
+                    text={t("settingsPage.general.hotkey.hyprlandConfigWriteWarningDescription", {
+                      path: BIDI_VALUE_TOKEN,
+                    })}
+                    value={hyprlandConfigStatus.path}
+                  />
                 </AlertDescription>
               </Alert>
             )}
@@ -3820,9 +3789,12 @@ EOF`,
                           disabled={isHotkeyRegistering}
                           className="text-xs text-muted-foreground/70 hover:text-foreground transition-colors disabled:opacity-50"
                         >
-                          {t("settingsPage.general.hotkey.resetToDefault", {
-                            hotkey: formatHotkeyLabel(effectiveDefaultHotkey),
-                          })}
+                          <BidiInterpolatedText
+                            text={t("settingsPage.general.hotkey.resetToDefault", {
+                              hotkey: BIDI_VALUE_TOKEN,
+                            })}
+                            value={formatHotkeyLabel(effectiveDefaultHotkey)}
+                          />
                         </button>
                       ) : null
                     }
@@ -3837,16 +3809,38 @@ EOF`,
                       </span>
                       <ActivationModeSelector
                         value={activationMode}
-                        onChange={setActivationMode}
-                        pushDisabledReason={
-                          !supportsPushToTalk
-                            ? pushToTalkUnavailableReason || t("windows.pttUnavailable")
-                            : undefined
-                        }
+                        // Main may be running a session-only mode; selecting it
+                        // again must not save it over the user's saved mode.
+                        onChange={(mode) => {
+                          if (mode !== activationMode) setActivationMode(mode);
+                        }}
+                        pushDisabledReason={pushToTalkUnavailableReason ?? undefined}
                       />
                     </div>
-                    {getCachedPlatform() === "linux" && activationMode === "push" && (
-                      <LinuxPttSetupInfo isAvailable={linuxPttAvailable} />
+                    {activationMode === "push" && gnomeHoldReleaseKey && (
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        <BidiInterpolatedText
+                          text={t("settingsPage.general.hotkey.gnomeHoldReleaseHint", {
+                            key: BIDI_VALUE_TOKEN,
+                          })}
+                          value={formatHotkeyLabel(gnomeHoldReleaseKey)}
+                        />
+                      </p>
+                    )}
+                    {/* Denied input access gets the setup box below instead. */}
+                    {pushToTalkUnavailableReason && !linuxInputAccessDenied && (
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        {pushToTalkUnavailableReason}
+                      </p>
+                    )}
+                    {getCachedPlatform() === "linux" &&
+                      (activationMode === "push" || linuxInputAccessDenied) && (
+                        <LinuxPttSetupInfo
+                          isAvailable={!linuxInputAccessDenied && linuxPttAvailable}
+                        />
+                      )}
+                    {activationMode === "push" && gnomeHoldInputAccessDenied && (
+                      <LinuxPttSetupInfo isAvailable={false} releaseOrder />
                     )}
                   </SettingsPanelRow>
                 )}
@@ -3906,16 +3900,26 @@ EOF`,
                   <HotkeyListInput
                     value={meetingKey}
                     onChange={(list) => registerMeetingHotkey(list)}
-                    onClear={async () => {
-                      await window.electronAPI?.registerMeetingHotkey?.("");
+                    onClear={async (): Promise<boolean> => {
+                      const result = await window.electronAPI?.registerMeetingHotkey?.("");
+                      if (!result?.success) {
+                        showAlertDialog({
+                          title: t("hooks.hotkeyRegistration.titles.notRegistered"),
+                          description:
+                            result?.message ||
+                            t("hooks.hotkeyRegistration.errors.couldNotRegister"),
+                        });
+                        return false;
+                      }
                       setMeetingKey("");
+                      return true;
                     }}
                     validate={validateMeetingHotkey}
                     disabled={isMeetingHotkeyRegistering}
                     maxHotkeys={isUsingNativeShortcut ? 1 : undefined}
                   />
                 </SettingsPanelRow>
-                <SettingsPanelRow className="flex items-center justify-between gap-3 border-t border-border/40 dark:border-white/5">
+                <SettingsPanelRow className="flex items-center justify-between gap-3 border-t border-border/70 dark:border-white/10">
                   <span className="text-xs text-muted-foreground/80">
                     {t("settingsPage.general.meetingHotkey.layoutLabel")}
                   </span>
@@ -3931,13 +3935,13 @@ EOF`,
                     <SelectContent>
                       <SelectItem
                         value="full-width"
-                        className="text-xs py-1.5 pl-2.5 pr-7 rounded-md"
+                        className="text-xs py-1.5 ps-2.5 pe-7 rounded-md"
                       >
                         {t("settingsPage.general.meetingHotkey.layoutFullWidth")}
                       </SelectItem>
                       <SelectItem
                         value="side-panel"
-                        className="text-xs py-1.5 pl-2.5 pr-7 rounded-md"
+                        className="text-xs py-1.5 ps-2.5 pe-7 rounded-md"
                       >
                         {t("settingsPage.general.meetingHotkey.layoutSidePanel")}
                       </SelectItem>
@@ -4017,11 +4021,6 @@ EOF`,
                       </div>
                     </div>
                   )}
-                  {!migration && cloudBackupEnabled && isSignedIn && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t("settingsPage.privacy.cloudNotesMigrationDone")}
-                    </p>
-                  )}
                   {cloudBackupEnabled &&
                     isSignedIn &&
                     (() => {
@@ -4057,17 +4056,95 @@ EOF`,
               <SettingsPanel>
                 <SettingsPanelRow>
                   <SettingsRow
+                    label={t("settingsPage.privacy.insightsSync")}
+                    description={
+                      !isSignedIn
+                        ? t("settingsPage.privacy.insightsSyncRequiresAccount")
+                        : !insightsSyncAllowedByPolicy
+                          ? t("common.managedByOrg")
+                          : effectiveDataRetentionEnabled
+                            ? t("settingsPage.privacy.insightsSyncDescription")
+                            : t("settingsPage.privacy.insightsSyncRequiresHistory")
+                    }
+                  >
+                    {/* With history off nothing is counted anywhere: this
+                        device records no counter, and the cloud writes none
+                        either, because analyticsSyncEnabled withholds the
+                        localDate its analytics write requires. Turning this on
+                        could therefore only promise a sync that never happens —
+                        but an already-on toggle must stay switchable off. */}
+                    <Toggle
+                      checked={insightsSyncEnabled}
+                      disabled={
+                        !isSignedIn ||
+                        !canToggleInsightsSync ||
+                        (!effectiveDataRetentionEnabled && !insightsSyncEnabled)
+                      }
+                      onChange={(enabled) => {
+                        if (enabled) void enableInsightsSync();
+                        else disableInsightsSync();
+                      }}
+                    />
+                  </SettingsRow>
+                </SettingsPanelRow>
+                <SettingsPanelRow>
+                  <SettingsRow
+                    label={t("insights.leaderboard.title")}
+                    description={
+                      !isSignedIn
+                        ? t("settingsPage.privacy.leaderboardRequiresAccount")
+                        : leaderboardParticipationError === "read"
+                          ? t("insights.leaderboard.activationError")
+                          : leaderboardLeavePending
+                            ? t("insights.leaderboard.leavePending")
+                            : !insightsSyncAllowedByPolicy
+                              ? t("common.managedByOrg")
+                              : !effectiveDataRetentionEnabled
+                                ? t("settingsPage.privacy.leaderboardRequiresHistory")
+                                : t("settingsPage.privacy.leaderboardDescription")
+                    }
+                  >
+                    <Toggle
+                      checked={isSignedIn && leaderboardParticipationEnabled}
+                      disabled={
+                        !isSignedIn ||
+                        !leaderboardParticipationReady ||
+                        leaderboardPreferencePending ||
+                        leaderboardParticipationUpdating ||
+                        leaderboardParticipationError === "read" ||
+                        (!leaderboardParticipationEnabled &&
+                          (!effectiveDataRetentionEnabled ||
+                            !insightsSyncAllowedByPolicy ||
+                            (!insightsSyncEnabled && !canToggleInsightsSync)))
+                      }
+                      onChange={(enabled) => void updateLeaderboardParticipation(enabled)}
+                    />
+                  </SettingsRow>
+                </SettingsPanelRow>
+                <SettingsPanelRow>
+                  <SettingsRow
                     label={t("settingsPage.privacy.usageAnalytics")}
                     description={t("settingsPage.privacy.usageAnalyticsDescription")}
                   >
                     <Toggle checked={telemetryEnabled} onChange={setTelemetryEnabled} />
                   </SettingsRow>
                 </SettingsPanelRow>
+                <SettingsPanelRow>
+                  <SettingsRow
+                    label={t("settingsPage.privacy.modelListUpdates")}
+                    description={t("settingsPage.privacy.modelListUpdatesDescription")}
+                  >
+                    <Toggle
+                      checked={modelListUpdates}
+                      onChange={(enabled) => void updateModelListUpdates(enabled)}
+                    />
+                  </SettingsRow>
+                </SettingsPanelRow>
               </SettingsPanel>
             </div>
 
             {/* Audio Retention */}
-            <div className="border-t border-border/40 pt-6">
+            <div className="border-t border-border/70 pt-6">
               <SectionHeader
                 title={t("settingsPage.privacy.audioRetention")}
                 description={t("settingsPage.privacy.audioRetentionDescription")}
@@ -4114,11 +4191,11 @@ EOF`,
                     label={t("settingsPage.privacy.audioStorageUsage")}
                     description={
                       audioStorageUsage.fileCount > 0
-                        ? t("settingsPage.privacy.audioStorageFiles", {
+                        ? t("settingsPage.privacy.audioStorageHistoryFiles", {
                             count: audioStorageUsage.fileCount,
                             size: formatBytes(audioStorageUsage.totalBytes),
                           })
-                        : t("settingsPage.privacy.audioStorageEmpty")
+                        : t("settingsPage.privacy.audioStorageHistoryEmpty")
                     }
                   >
                     <Button
@@ -4128,7 +4205,7 @@ EOF`,
                       disabled={audioStorageUsage.fileCount === 0}
                       onClick={handleClearAllAudio}
                     >
-                      {t("settingsPage.privacy.clearAllAudio")}
+                      {t("settingsPage.privacy.clearHistoryAudio")}
                     </Button>
                   </SettingsRow>
                 </SettingsPanelRow>
@@ -4136,7 +4213,7 @@ EOF`,
             </div>
 
             {/* Data Retention */}
-            <div className="border-t border-border/40 pt-6">
+            <div className="border-t border-border/70 pt-6">
               <SettingsPanel>
                 <SettingsPanelRow>
                   <SettingsRow
@@ -4162,7 +4239,12 @@ EOF`,
                     <select
                       value={transcriptRetentionDays}
                       disabled={!effectiveDataRetentionEnabled}
-                      onChange={(e) => setTranscriptRetentionDays(parseInt(e.target.value, 10))}
+                      onChange={(e) => {
+                        setTranscriptRetentionDays(parseInt(e.target.value, 10));
+                        // A shorter period may remove counters, and Insights would otherwise
+                        // open on the kept totals that still count them.
+                        clearInsightsCache();
+                      }}
                       className={RETENTION_SELECT_CLASS}
                     >
                       <option value={0}>
@@ -4192,7 +4274,7 @@ EOF`,
             </div>
 
             {/* Permissions */}
-            <div className="border-t border-border/40 pt-6">
+            <div className="border-t border-border/70 pt-6">
               <SectionHeader
                 title={t("settingsPage.permissions.title")}
                 description={t("settingsPage.permissions.description")}
@@ -4296,19 +4378,34 @@ EOF`,
                     description={
                       updateStatus.isCustomBuild
                         ? "Updates are managed by the custom build workflow."
-                        : updateStatus.isDevelopment
-                          ? t("settingsPage.general.updates.devMode")
-                          : isUpdateAvailable
-                            ? t("settingsPage.general.updates.newVersionAvailable")
-                            : t("settingsPage.general.updates.latestVersion")
+                        : organizationManagesUpdates
+                          ? t("settingsPage.general.updates.itManaged")
+                          : updateStatus.isDevelopment
+                            ? t("settingsPage.general.updates.devMode")
+                            : !updateStatus.isSupported
+                              ? t("settingsPage.general.updates.managedByPackageManager")
+                              : isUpdateAvailable
+                                ? t("settingsPage.general.updates.newVersionAvailable")
+                                : updatePolicyPending
+                                  ? t("settingsPage.general.updates.policyLoading")
+                                  : updatePolicyUnavailable
+                                    ? t("settingsPage.general.updates.policyUnavailable")
+                                    : t("settingsPage.general.updates.latestVersion")
                     }
                   >
                     <div className="flex items-center gap-2.5">
-                      <span className="text-xs tabular-nums text-muted-foreground font-mono">
+                      <span
+                        dir="ltr"
+                        className="text-xs tabular-nums text-muted-foreground font-mono"
+                      >
                         {currentVersion || t("settingsPage.general.updates.versionPlaceholder")}
                       </span>
                       {updateStatus.isCustomBuild ? (
                         <Badge variant="outline">Custom</Badge>
+                      ) : organizationManagesUpdates ? (
+                        <Badge variant="outline">
+                          {t("settingsPage.general.updates.managedBadge")}
+                        </Badge>
                       ) : updateStatus.isDevelopment ? (
                         <Badge variant="warning">
                           {t("settingsPage.general.updates.badges.dev")}
@@ -4326,155 +4423,211 @@ EOF`,
                   </SettingsRow>
                 </SettingsPanelRow>
 
-                <SettingsPanelRow>
-                  <div className="space-y-2.5">
-                    <Button
-                      onClick={async () => {
-                        try {
-                          const result = await checkForUpdates();
-                          if (result && !result.updateAvailable) {
-                            toast({
-                              title: t("settingsPage.general.updates.dialogs.noUpdates.title"),
-                              description: t(
-                                "settingsPage.general.updates.dialogs.noUpdates.description"
-                              ),
-                            });
-                          }
-                        } catch {}
-                      }}
-                      disabled={
-                        checkingForUpdates ||
-                        updateStatus.isDevelopment ||
-                        updateStatus.updatesDisabled
-                      }
-                      variant="outline"
-                      className="w-full"
-                      size="sm"
+                {updateStatus.isSupported && !updateStatus.updatesDisabled && (
+                  <SettingsPanelRow>
+                    <SettingsRow
+                      label={t("settingsPage.general.updates.automaticUpdates")}
+                      description={t(
+                        updatePolicyPending
+                          ? "settingsPage.general.updates.policyLoading"
+                          : updateToggleLocked
+                            ? "settingsPage.general.updates.managedByOrganization"
+                            : "settingsPage.general.updates.automaticUpdatesDescription"
+                      )}
                     >
-                      <RefreshCw
-                        size={13}
-                        className={`mr-1.5 ${checkingForUpdates ? "animate-spin" : ""}`}
+                      <Toggle
+                        checked={updateStatus.effectiveAutoUpdatesEnabled ?? autoUpdatesEnabled}
+                        onChange={setAutoUpdatesEnabled}
+                        disabled={updateToggleLocked}
+                        ariaLabel={t("settingsPage.general.updates.automaticUpdates")}
                       />
-                      {checkingForUpdates
-                        ? t("settingsPage.general.updates.checking")
-                        : t("settingsPage.general.updates.checkForUpdates")}
-                    </Button>
+                    </SettingsRow>
+                  </SettingsPanelRow>
+                )}
 
-                    {isUpdateAvailable && !updateStatus.updateDownloaded && (
-                      <div className="space-y-2">
-                        <Button
-                          onClick={async () => {
-                            try {
-                              await downloadUpdate();
-                            } catch {
-                              showAlertDialog({
-                                title: t(
-                                  "settingsPage.general.updates.dialogs.downloadFailed.title"
-                                ),
-                                description: t(
-                                  "settingsPage.general.updates.dialogs.downloadFailed.description"
-                                ),
-                              });
-                            }
-                          }}
-                          disabled={downloadingUpdate}
-                          variant="success"
-                          className="w-full"
-                          size="sm"
-                        >
-                          <Download
-                            size={13}
-                            className={`mr-1.5 ${downloadingUpdate ? "animate-pulse" : ""}`}
-                          />
-                          {downloadingUpdate
-                            ? t("settingsPage.general.updates.downloading", {
-                                progress: Math.round(updateDownloadProgress),
-                              })
-                            : t("settingsPage.general.updates.downloadUpdate", {
-                                version: updateInfo?.version || "",
-                              })}
-                        </Button>
-
-                        {downloadingUpdate && (
-                          <div className="h-1 w-full overflow-hidden rounded-full bg-muted/50">
-                            <div
-                              className="h-full bg-success transition-[width] duration-200 rounded-full"
-                              style={{
-                                width: `${Math.min(100, Math.max(0, updateDownloadProgress))}%`,
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {updateStatus.updateDownloaded && (
-                      <Button
-                        onClick={() => {
-                          showConfirmDialog({
-                            title: t("settingsPage.general.updates.dialogs.installUpdate.title"),
-                            description: t(
-                              "settingsPage.general.updates.dialogs.installUpdate.description",
-                              { version: updateInfo?.version || "" }
-                            ),
-                            confirmText: t(
-                              "settingsPage.general.updates.dialogs.installUpdate.confirmText"
-                            ),
-                            onConfirm: async () => {
+                {showUpdateDetails && (
+                  <SettingsPanelRow>
+                    <div className="space-y-2.5">
+                      {isUpdateAvailable && !updateStatus.updateDownloaded && (
+                        <div className="space-y-2">
+                          <Button
+                            onClick={async () => {
                               try {
-                                await installUpdateAction();
-                              } catch {
+                                await downloadUpdate();
+                              } catch (error) {
+                                const policyMessage = updatePolicyMessageKey(error);
+                                if (policyMessage) {
+                                  toast({ title: t(policyMessage) });
+                                  return;
+                                }
                                 showAlertDialog({
                                   title: t(
-                                    "settingsPage.general.updates.dialogs.installFailed.title"
+                                    "settingsPage.general.updates.dialogs.downloadFailed.title"
                                   ),
                                   description: t(
-                                    "settingsPage.general.updates.dialogs.installFailed.description"
+                                    "settingsPage.general.updates.dialogs.downloadFailed.description"
                                   ),
                                 });
                               }
-                            },
-                          });
-                        }}
-                        disabled={installInitiated}
-                        className="w-full"
-                        size="sm"
-                      >
-                        <RefreshCw
-                          size={14}
-                          className={`mr-2 ${installInitiated ? "animate-spin" : ""}`}
-                        />
-                        {installInitiated
-                          ? t("settingsPage.general.updates.restarting")
-                          : t("settingsPage.general.updates.installAndRestart")}
-                      </Button>
-                    )}
-                  </div>
+                            }}
+                            disabled={downloadingUpdate}
+                            variant="success"
+                            className="w-full"
+                            size="sm"
+                          >
+                            <Download
+                              size={13}
+                              className={`me-1.5 ${downloadingUpdate ? "animate-pulse" : ""}`}
+                            />
+                            {downloadingUpdate
+                              ? t("settingsPage.general.updates.downloading", {
+                                  progress: Math.round(updateDownloadProgress),
+                                })
+                              : t("settingsPage.general.updates.downloadUpdate", {
+                                  version: updateInfo?.version || "",
+                                })}
+                          </Button>
 
-                  {updateInfo?.releaseNotes && (
-                    <div className="mt-4 pt-4 border-t border-border/30">
-                      <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-2">
-                        {t("settingsPage.general.updates.whatsNew", {
-                          version: updateInfo.version,
-                        })}
-                      </p>
-                      <div
-                        className="text-xs text-muted-foreground [&_ul]:list-disc [&_ul]:pl-4 [&_ul]:space-y-1 [&_ol]:list-decimal [&_ol]:pl-4 [&_ol]:space-y-1 [&_li]:pl-1 [&_p]:mb-2 [&_p:last-child]:mb-0 [&_a]:text-link [&_a]:underline"
-                        dangerouslySetInnerHTML={{ __html: updateInfo.releaseNotes }}
-                      />
+                          {downloadingUpdate && (
+                            <div className="h-1 w-full overflow-hidden rounded-full bg-muted/50">
+                              <div
+                                className="h-full bg-success transition-[width] duration-200 rounded-full"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, updateDownloadProgress))}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {updateStatus.updateDownloaded && (
+                        <Button
+                          onClick={() => {
+                            showConfirmDialog({
+                              title: t("settingsPage.general.updates.dialogs.installUpdate.title"),
+                              description: t(
+                                "settingsPage.general.updates.dialogs.installUpdate.description",
+                                { version: updateInfo?.version || "" }
+                              ),
+                              confirmText: t(
+                                "settingsPage.general.updates.dialogs.installUpdate.confirmText"
+                              ),
+                              onConfirm: async () => {
+                                try {
+                                  await installUpdateAction();
+                                } catch (error) {
+                                  const policyMessage = updatePolicyMessageKey(error);
+                                  if (policyMessage) {
+                                    toast({ title: t(policyMessage) });
+                                    return;
+                                  }
+                                  showAlertDialog({
+                                    title: t(
+                                      "settingsPage.general.updates.dialogs.installFailed.title"
+                                    ),
+                                    description: t(
+                                      "settingsPage.general.updates.dialogs.installFailed.description"
+                                    ),
+                                  });
+                                }
+                              },
+                            });
+                          }}
+                          disabled={installInitiated}
+                          className="w-full"
+                          size="sm"
+                        >
+                          <RefreshCw
+                            size={14}
+                            className={`me-2 ${installInitiated ? "animate-spin" : ""}`}
+                          />
+                          {installInitiated
+                            ? t("settingsPage.general.updates.restarting")
+                            : t("settingsPage.general.updates.installAndRestart")}
+                        </Button>
+                      )}
                     </div>
-                  )}
-                </SettingsPanelRow>
+
+                    {updateInfo?.releaseNotes && (
+                      <div className="mt-4 pt-4 border-t border-border/70">
+                        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-2">
+                          <BidiInterpolatedText
+                            text={t("settingsPage.general.updates.whatsNew", {
+                              version: BIDI_VALUE_TOKEN,
+                            })}
+                            value={updateInfo.version}
+                          />
+                        </p>
+                        <div
+                          className="text-xs text-muted-foreground [&_ul]:list-disc [&_ul]:ps-4 [&_ul]:space-y-1 [&_ol]:list-decimal [&_ol]:ps-4 [&_ol]:space-y-1 [&_li]:ps-1 [&_p]:mb-2 [&_p:last-child]:mb-0 [&_a]:text-link [&_a]:underline"
+                          dangerouslySetInnerHTML={{ __html: updateInfo.releaseNotes }}
+                        />
+                      </div>
+                    )}
+                  </SettingsPanelRow>
+                )}
               </SettingsPanel>
+              {!updateStatus.updatesDisabled &&
+                organizationManagesUpdates &&
+                updateStatus.stagedUpdate && (
+                  <p role="status" className="mt-3 text-xs text-warning">
+                    {t("settingsPage.general.updates.stagedBeforePolicy")}
+                  </p>
+                )}
+              <div className="mt-5 flex justify-end">
+                <Button
+                  onClick={async () => {
+                    try {
+                      const result = await checkForUpdates();
+                      const policyMessage = updatePolicyMessageKey(result);
+                      if (policyMessage) {
+                        toast({ title: t(policyMessage) });
+                      } else if (result && !result.updateAvailable) {
+                        toast({
+                          title: t("settingsPage.general.updates.dialogs.noUpdates.title"),
+                          description: t(
+                            "settingsPage.general.updates.dialogs.noUpdates.description"
+                          ),
+                        });
+                      }
+                    } catch {
+                      showAlertDialog({
+                        title: t("settingsPage.general.updates.dialogs.checkFailed.title"),
+                        description: t(
+                          "settingsPage.general.updates.dialogs.checkFailed.description"
+                        ),
+                      });
+                    }
+                  }}
+                  disabled={
+                    checkingForUpdates ||
+                    updateStatus.updatesDisabled ||
+                    updatePolicyPending ||
+                    (!organizationManagesUpdates &&
+                      (updateStatus.isDevelopment || !updateStatus.isSupported))
+                  }
+                  variant="outline"
+                  size="sm"
+                >
+                  <RefreshCw
+                    size={13}
+                    className={`me-1.5 ${checkingForUpdates ? "animate-spin" : ""}`}
+                  />
+                  {checkingForUpdates
+                    ? t("settingsPage.general.updates.checking")
+                    : t("settingsPage.general.updates.checkForUpdates")}
+                </Button>
+              </div>
             </div>
 
             {/* Developer Tools */}
-            <div className="border-t border-border/40 pt-6">
+            <div className="border-t border-border/70 pt-6">
               <DeveloperSection />
             </div>
 
             {/* Data Management */}
-            <div className="border-t border-border/40 pt-6">
+            <div className="border-t border-border/70 pt-6">
               <SectionHeader
                 title={t("settingsPage.developer.dataManagementTitle")}
                 description={t("settingsPage.developer.dataManagementDescription")}
@@ -4485,7 +4638,11 @@ EOF`,
                   <SettingsPanelRow>
                     <SettingsRow
                       label={t("settingsPage.developer.modelCache")}
-                      description={cachePathHint}
+                      description={
+                        <span dir="ltr" className="block break-all">
+                          {cachePathHint}
+                        </span>
+                      }
                     >
                       <div className="flex items-center gap-2">
                         <Button
@@ -4493,7 +4650,7 @@ EOF`,
                           size="sm"
                           onClick={() => window.electronAPI?.openWhisperModelsFolder?.()}
                         >
-                          <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+                          <FolderOpen className="me-1.5 h-3.5 w-3.5" />
                           {t("settingsPage.developer.open")}
                         </Button>
                         <Button
@@ -4509,6 +4666,20 @@ EOF`,
                       </div>
                     </SettingsRow>
                   </SettingsPanelRow>
+                  {retiredLocalModels.length > 0 && (
+                    <SettingsPanelRow>
+                      <SettingsRow
+                        label={t("settingsPage.developer.retiredModels.label")}
+                        description={t("settingsPage.developer.retiredModels.description", {
+                          models: retiredLocalModels.map(({ name }) => name).join(", "),
+                        })}
+                      >
+                        <Button variant="destructive" size="sm" onClick={handleRemoveRetiredModels}>
+                          {t("settingsPage.developer.retiredModels.remove")}
+                        </Button>
+                      </SettingsRow>
+                    </SettingsPanelRow>
+                  )}
                 </SettingsPanel>
 
                 <SettingsPanel>
@@ -4523,20 +4694,29 @@ EOF`,
                             title: t("settingsPage.developer.resetAll.title"),
                             description: t("settingsPage.developer.resetAll.description"),
                             onConfirm: async () => {
+                              resetChatForAccountChange();
                               try {
                                 try {
                                   await signOut();
                                 } catch {}
-                                await window.electronAPI?.cleanupApp();
-                                showAlertDialog({
-                                  title: t("settingsPage.developer.resetAll.successTitle"),
-                                  description: t(
-                                    "settingsPage.developer.resetAll.successDescription"
-                                  ),
-                                });
-                                setTimeout(() => {
-                                  window.location.reload();
-                                }, 1000);
+                                const cleanup = await window.electronAPI?.cleanupApp();
+                                if (cleanup && !cleanup.success) {
+                                  showAlertDialog({
+                                    title: t("settingsPage.developer.resetAll.failedTitle"),
+                                    description: t(
+                                      "settingsPage.developer.resetAll.failedDescription"
+                                    ),
+                                  });
+                                } else {
+                                  showAlertDialog({
+                                    title: t("settingsPage.developer.resetAll.successTitle"),
+                                    description: t(
+                                      "settingsPage.developer.resetAll.successDescription"
+                                    ),
+                                  });
+                                }
+                                // cleanup-app closes the database before removing files; relaunch reopens it.
+                                setTimeout(() => window.electronAPI?.relaunchApp(), 1000);
                               } catch {
                                 showAlertDialog({
                                   title: t("settingsPage.developer.resetAll.failedTitle"),
@@ -4571,6 +4751,8 @@ EOF`,
 
   return (
     <>
+      {insightsOptInDialog}
+
       <ConfirmDialog
         open={confirmDialog.open}
         onOpenChange={(open) => !open && hideConfirmDialog()}
@@ -4635,11 +4817,13 @@ EOF`,
                 ? (initialSubTab as SpeechTab | undefined)
                 : undefined
             }
+            selectedTab={speechTab}
+            onSelectTab={onSpeechTabChange}
             renderDictation={() => (
               <div className="space-y-6">
                 <TranscriptionSection
+                  accountId={isSignedIn && !isOfflineAccount ? user?.id : undefined}
                   isSignedIn={isSignedIn ?? false}
-                  startOnboarding={startOnboarding}
                   cloudTranscriptionMode={cloudTranscriptionMode}
                   setCloudTranscriptionMode={setCloudTranscriptionMode}
                   useLocalWhisper={useLocalWhisper}
@@ -4655,6 +4839,8 @@ EOF`,
                   setWhisperModel={setWhisperModel}
                   parakeetModel={parakeetModel}
                   setParakeetModel={setParakeetModel}
+                  cohereModel={cohereModel}
+                  setCohereModel={setCohereModel}
                   cloudTranscriptionBaseUrl={cloudTranscriptionBaseUrl}
                   setCloudTranscriptionBaseUrl={setCloudTranscriptionBaseUrl}
                   transcriptionMode={transcriptionMode}
@@ -4668,7 +4854,7 @@ EOF`,
                   toast={toast}
                 />
                 {transcriptionMode === "local" &&
-                  localTranscriptionProvider !== "nvidia" &&
+                  localTranscriptionProvider === "whisper" &&
                   renderWhisperVadSettings()}
               </div>
             )}
@@ -4676,7 +4862,7 @@ EOF`,
               <div className="space-y-6">
                 <MeetingTranscriptionPanel />
                 {transcriptionMode === "local" &&
-                  localTranscriptionProvider !== "nvidia" &&
+                  localTranscriptionProvider === "whisper" &&
                   renderWhisperVadSettings()}
               </div>
             )}
@@ -4694,6 +4880,8 @@ EOF`,
             initialTab={
               activeSection === "llms" ? (initialSubTab as LlmTab | undefined) : undefined
             }
+            selectedTab={llmTab}
+            onSelectTab={onLlmTabChange}
             renderChatIntelligence={() => <ChatAgentSettings />}
             renderDictationCleanup={() => (
               <div className="space-y-6">
@@ -4704,7 +4892,7 @@ EOF`,
                   }}
                   toast={toast}
                 />
-                <div className="border-t border-border/40 pt-6">
+                <div className="border-t border-border/70 pt-6">
                   <SectionHeader
                     title={t("settingsPage.prompts.title")}
                     description={t("settingsPage.prompts.description")}

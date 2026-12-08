@@ -1,17 +1,30 @@
-import { useCallback } from "react";
+import { useManagedScopeResolution } from "../../stores/enterpriseIdentityStore";
+import { ShieldCheck } from "../icons";
+import { EnterpriseAudioSettings } from "./EnterpriseAudioSettings";
+import { useRegistryVersion } from "../../hooks/useRegistryVersion";
 import { useTranslation } from "react-i18next";
-import { Cloud, Key, Cpu, Network } from "lucide-react";
-import { useSettingsStore } from "../../stores/settingsStore";
-import { usePolicyModeOptions } from "../../hooks/usePolicy";
+import { Cloud, Key, Cpu, Network } from "../icons";
+import {
+  selectMeetingLocalModel,
+  selectSavedMeetingLocalModel,
+  useSettingsStore,
+} from "../../stores/settingsStore";
+import { usePolicyModeOptions, usePolicySnapshot } from "../../hooks/usePolicy";
+import { isModeAllowedByPolicy } from "../../stores/policyRules";
+import { requestSignIn } from "../../utils/requestSignIn";
+import { Button } from "../ui/button";
 import { InferenceModeSelector, SettingsRow } from "../ui/SettingsSection";
 import type { InferenceModeOption } from "../ui/SettingsSection";
 import { Toggle } from "../ui/toggle";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import TranscriptionModelPicker from "../TranscriptionModelPicker";
 import type { InferenceMode } from "../../types/electron";
-import { useStartOnboarding } from "../../hooks/useStartOnboarding";
-import { getStreamingTranscriptionProviders } from "../../models/ModelRegistry";
+import {
+  getMeetingStreamingTranscriptionProviders,
+  enterpriseProviderName,
+} from "../../models/ModelRegistry";
 
-const MEETING_BYOK_PROVIDER_IDS = getStreamingTranscriptionProviders().map(
+const MEETING_BYOK_PROVIDER_IDS = getMeetingStreamingTranscriptionProviders().map(
   (provider) => provider.id
 );
 
@@ -30,23 +43,66 @@ export function MeetingSpeakerDetectionRow() {
   );
 }
 
+function MeetingEchoCancellationRow() {
+  const { t } = useTranslation();
+  const meetingAecEnabled = useSettingsStore((s) => s.meetingAecEnabled);
+  const setMeetingAecEnabled = useSettingsStore((s) => s.setMeetingAecEnabled);
+
+  return (
+    <SettingsRow
+      label={t("settingsPage.transcription.aec.toggle.title")}
+      description={t("settingsPage.transcription.aec.toggle.description")}
+    >
+      <Toggle checked={meetingAecEnabled} onChange={setMeetingAecEnabled} />
+    </SettingsRow>
+  );
+}
+
+// A stereo interface with the mic on its second input records silence on
+// Input 1 (#2893). A recording offers the switch once; it never makes it.
+export function MeetingMicChannelRow() {
+  const { t } = useTranslation();
+  const meetingMicChannel = useSettingsStore((s) => s.meetingMicChannel);
+  const setMeetingMicChannel = useSettingsStore((s) => s.setMeetingMicChannel);
+
+  return (
+    <SettingsRow
+      label={t("settings.meeting.micChannel.title")}
+      description={t("settings.meeting.micChannel.description")}
+    >
+      <Select
+        value={String(meetingMicChannel)}
+        onValueChange={(value) => setMeetingMicChannel(value === "1" ? 1 : 0)}
+      >
+        <SelectTrigger className="w-40" aria-label={t("settings.meeting.micChannel.title")}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="0">{t("settings.meeting.micChannel.input1")}</SelectItem>
+          <SelectItem value="1">{t("settings.meeting.micChannel.input2")}</SelectItem>
+        </SelectContent>
+      </Select>
+    </SettingsRow>
+  );
+}
+
 const noop = () => {};
 
 export function MeetingTranscriptionPanel() {
+  useRegistryVersion();
   const { t } = useTranslation();
-  const startOnboarding = useStartOnboarding();
+  const policySnapshot = usePolicySnapshot();
+  const enterprise = useManagedScopeResolution("transcription", "managed", "realtime");
+  const enterpriseAvailable = enterprise.kind === "managed";
 
+  const settings = useSettingsStore();
   const {
     isSignedIn,
     meetingTranscriptionMode,
     setMeetingTranscriptionMode,
     setMeetingUseLocalWhisper,
-    meetingWhisperModel,
-    setMeetingWhisperModel,
     meetingLocalTranscriptionProvider,
     setMeetingLocalTranscriptionProvider,
-    meetingParakeetModel,
-    setMeetingParakeetModel,
     meetingCloudTranscriptionProvider,
     setMeetingCloudTranscriptionProvider,
     meetingCloudTranscriptionModel,
@@ -54,7 +110,16 @@ export function MeetingTranscriptionPanel() {
     meetingCloudTranscriptionBaseUrl,
     setMeetingCloudTranscriptionBaseUrl,
     setMeetingCloudTranscriptionMode,
-  } = useSettingsStore();
+    enterpriseTranscriptionSetupMode,
+  } = settings;
+  const managed = useManagedScopeResolution(
+    "transcription",
+    enterpriseTranscriptionSetupMode,
+    "realtime"
+  );
+  const managedActive = managed.kind === "managed";
+  const managedRequired =
+    managedActive && (managed.mode === "managed_required" || !managed.allowManualSetup);
   const {
     modes: transcriptionModes,
     effectiveMode: effectiveTranscriptionMode,
@@ -67,7 +132,7 @@ export function MeetingTranscriptionPanel() {
         description: t("settingsPage.transcription.modes.openwhisprDesc"),
         icon: <Cloud className="w-4 h-4" />,
         disabled: !isSignedIn,
-        badge: !isSignedIn ? t("common.freeAccountRequired") : undefined,
+        signInRequired: !isSignedIn,
       },
       {
         id: "providers",
@@ -81,6 +146,16 @@ export function MeetingTranscriptionPanel() {
         description: t("settingsPage.transcription.modes.localDesc"),
         icon: <Cpu className="w-4 h-4" />,
       },
+      ...(enterpriseAvailable
+        ? [
+            {
+              id: "enterprise" as const,
+              label: t("settingsPage.transcription.modes.enterprise"),
+              description: t("settingsPage.transcription.modes.enterpriseDesc"),
+              icon: <ShieldCheck className="w-4 h-4" />,
+            },
+          ]
+        : []),
       {
         id: "self-hosted",
         label: t("settingsPage.transcription.modes.selfHosted"),
@@ -92,13 +167,23 @@ export function MeetingTranscriptionPanel() {
     ],
     "transcription",
     meetingTranscriptionMode,
-    { byokProviders: MEETING_BYOK_PROVIDER_IDS }
+    {
+      byokProviders: MEETING_BYOK_PROVIDER_IDS,
+      enterpriseProviders: ["azure", "openai-compatible"],
+    }
   );
   const handleTranscriptionModeSelect = (mode: InferenceMode) => {
     if (!isModeAllowed(mode)) return;
     if (mode === "self-hosted") return;
     if (mode === "openwhispr" && !isSignedIn) {
-      startOnboarding();
+      requestSignIn();
+      return;
+    }
+    // Only the explicit enterprise controls change the setup mode dictation and uploads
+    // share. Managed setup outranks the personal mode, which stays as the user left it
+    // so "Use personal setup" returns to it.
+    if (mode === "enterprise") {
+      useSettingsStore.getState().setEnterpriseTranscriptionSetupMode("managed");
       return;
     }
     if (mode === effectiveTranscriptionMode) return;
@@ -106,20 +191,6 @@ export function MeetingTranscriptionPanel() {
     setMeetingUseLocalWhisper(mode === "local");
     setMeetingCloudTranscriptionMode(mode === "openwhispr" ? "openwhispr" : "byok");
   };
-
-  const handleLocalTranscriptionModelSelect = useCallback(
-    (modelId: string, providerId?: string) => {
-      if (
-        providerId === "nvidia" ||
-        (!providerId && meetingLocalTranscriptionProvider === "nvidia")
-      ) {
-        setMeetingParakeetModel(modelId);
-      } else {
-        setMeetingWhisperModel(modelId);
-      }
-    },
-    [meetingLocalTranscriptionProvider, setMeetingParakeetModel, setMeetingWhisperModel]
-  );
 
   const renderTranscriptionPicker = (mode: "cloud" | "local") => (
     <TranscriptionModelPicker
@@ -129,10 +200,8 @@ export function MeetingTranscriptionPanel() {
       onCloudProviderSelect={setMeetingCloudTranscriptionProvider}
       selectedCloudModel={meetingCloudTranscriptionModel}
       onCloudModelSelect={setMeetingCloudTranscriptionModel}
-      selectedLocalModel={
-        meetingLocalTranscriptionProvider === "nvidia" ? meetingParakeetModel : meetingWhisperModel
-      }
-      onLocalModelSelect={handleLocalTranscriptionModelSelect}
+      selectedLocalModel={selectSavedMeetingLocalModel(settings)}
+      onLocalModelSelect={selectMeetingLocalModel}
       selectedLocalProvider={meetingLocalTranscriptionProvider}
       onLocalProviderSelect={setMeetingLocalTranscriptionProvider}
       useLocalWhisper={mode === "local"}
@@ -144,17 +213,77 @@ export function MeetingTranscriptionPanel() {
     />
   );
 
+  // Only true when the org's policy actually allows the enterprise
+  // transcription mode — an empty list can also mean e.g. a self-hosted-only
+  // policy, where this specific explanation would be false.
+  const emptyListIsEnterpriseOnly =
+    transcriptionModes.length === 0 &&
+    isModeAllowedByPolicy(policySnapshot, "transcription", "enterprise");
+
   return (
     <div className="space-y-3">
-      <InferenceModeSelector
-        modes={transcriptionModes}
-        activeMode={effectiveTranscriptionMode}
-        onSelect={handleTranscriptionModeSelect}
-      />
+      <EnterpriseAudioSettings />
+      {managedActive && (
+        <div className="rounded-lg border border-primary/20 bg-primary/[0.03] p-3">
+          <p className="text-sm font-medium">
+            {t("settingsPage.aiModels.managedEnterprise.title")}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {enterpriseProviderName(managed.provider)} · {managed.model}
+          </p>
+          {!managedRequired && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="mt-2"
+              onClick={() =>
+                useSettingsStore.getState().setEnterpriseTranscriptionSetupMode("manual")
+              }
+            >
+              {t("settingsPage.aiModels.managedEnterprise.usePersonalSetup")}
+            </Button>
+          )}
+        </div>
+      )}
+      {emptyListIsEnterpriseOnly && (
+        <p className="text-sm text-muted-foreground">
+          {t("settingsPage.transcription.meetingEnterpriseOnly")}
+        </p>
+      )}
+      {managed.kind === "error" ? (
+        <p role="alert" className="text-sm text-destructive">
+          {managed.messageKey ? t(managed.messageKey) : managed.message}
+        </p>
+      ) : (
+        <InferenceModeSelector
+          modes={
+            managedActive
+              ? transcriptionModes.filter((mode) => mode.id === "enterprise")
+              : transcriptionModes
+          }
+          activeMode={managedActive ? "enterprise" : effectiveTranscriptionMode}
+          onSelect={handleTranscriptionModeSelect}
+        />
+      )}
 
-      {effectiveTranscriptionMode === "providers" && renderTranscriptionPicker("cloud")}
-      {effectiveTranscriptionMode === "local" && renderTranscriptionPicker("local")}
+      {managed.kind === "manual" && effectiveTranscriptionMode === "openwhispr" && !isSignedIn && (
+        <p className="text-sm text-muted-foreground">
+          {t("settingsPage.transcription.meetingCloudSignedOut")}{" "}
+          <Button variant="link" className="h-auto p-0" onClick={requestSignIn}>
+            {t("common.signIn")}
+          </Button>
+        </p>
+      )}
+      {managed.kind === "manual" &&
+        effectiveTranscriptionMode === "providers" &&
+        renderTranscriptionPicker("cloud")}
+      {managed.kind === "manual" &&
+        effectiveTranscriptionMode === "local" &&
+        renderTranscriptionPicker("local")}
       <MeetingSpeakerDetectionRow />
+      <MeetingMicChannelRow />
+      <MeetingEchoCancellationRow />
     </div>
   );
 }

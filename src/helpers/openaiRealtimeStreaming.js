@@ -1,8 +1,23 @@
 const WebSocket = require("ws");
 const debugLogger = require("./debugLogger");
+const {
+  closedBeforeReady,
+  connectTimeoutError,
+  tagWebSocketError,
+} = require("./streamingCloseError");
+const { i18nMain } = require("./i18nMain");
+const {
+  DEFAULT_OPENAI_REALTIME_MODEL,
+  getHostedTranscriptionLanguageHint,
+} = require("../utils/languageSupport.ts");
 
 const WEBSOCKET_TIMEOUT_MS = 15000;
 const DISCONNECT_TIMEOUT_MS = 3000;
+// gpt-live-transcribe acks a commit only once every appended byte is
+// transcribed, and it ran at 0.3–0.8x real time in testing, so its final trails
+// the stop by a large fraction of the dictation length (partials keep streaming
+// meanwhile).
+const LIVE_TRANSCRIBE_COMMIT_TIMEOUT_MS = 30000;
 const SAMPLE_RATE = 24000;
 const COLD_START_BUFFER_MAX = 3 * SAMPLE_RATE * 2; // 3 seconds of 16-bit PCM
 const KEEPALIVE_INTERVAL_MS = 15000;
@@ -12,15 +27,33 @@ const SESSION_PREEMPT_MS = 55 * 60 * 1000;
 // on a cleaner channel pass their own vadThreshold.
 const DEFAULT_VAD_THRESHOLD = 0.6;
 
+// Matches the server's check, which may pin a snapshot id.
+const isLiveTranscribe = (model) => model.startsWith("gpt-live-transcribe");
+
+// gpt-live-transcribe rejects every turn_detection config ("Turn detection is
+// not supported for this transcription model"), so it never emits
+// speech_started/speech_stopped and a turn only completes once the client
+// commits — which disconnect() does on stop. Legacy models keep server VAD.
+const turnDetectionFor = (model, vadThreshold) =>
+  isLiveTranscribe(model)
+    ? null
+    : {
+        type: "server_vad",
+        threshold: vadThreshold,
+        silence_duration_ms: 600,
+        prefix_padding_ms: 500,
+      };
+
 // A socket factory does network work before the socket exists, so the dial
 // must be bounded; a socket resolving after the deadline is closed, not leaked.
-async function createSocketWithTimeout(createSocket, timeoutMs) {
-  const socketPromise = createSocket();
+async function createSocketWithTimeout(createSocket, timeoutMs, controller) {
+  const socketPromise = createSocket(controller.signal);
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      controller.abort();
       socketPromise.then((socket) => socket?.close?.()).catch(() => {});
-      reject(new Error("Realtime socket setup timeout"));
+      reject(connectTimeoutError("Realtime socket setup timeout"));
     }, timeoutMs);
   });
   try {
@@ -30,12 +63,23 @@ async function createSocketWithTimeout(createSocket, timeoutMs) {
   }
 }
 
+// Realtime transcription takes ISO-639-1 like the batch endpoint, so a
+// registry code such as "zh-TW" is reduced to its base; "auto" means no pin.
+function normalizeLanguage(language, model = DEFAULT_OPENAI_REALTIME_MODEL) {
+  if (typeof language !== "string") return null;
+  const trimmed = language.trim().toLowerCase();
+  if (!trimmed || trimmed === "auto") return null;
+  return getHostedTranscriptionLanguageHint(model, trimmed.split("-")[0]) ?? null;
+}
+
 class OpenAIRealtimeStreaming {
   constructor() {
     this.ws = null;
     this.isConnected = false;
     this.isConnecting = false;
     this.completedSegments = [];
+    this.pendingTranscriptions = new Set();
+    this.serverAcksCommits = false;
     this.currentPartial = "";
     this.onPartialTranscript = null;
     this.onFinalTranscript = null;
@@ -60,7 +104,8 @@ class OpenAIRealtimeStreaming {
     this.vadThreshold = DEFAULT_VAD_THRESHOLD;
     this.speechStartedCount = 0;
     this._vadEventCount = 0;
-    this.model = "gpt-4o-mini-transcribe";
+    this.model = DEFAULT_OPENAI_REALTIME_MODEL;
+    this.language = null;
     this.inputRate = SAMPLE_RATE;
     this.captureRate = SAMPLE_RATE;
     this.coldStartBuffer = [];
@@ -68,6 +113,7 @@ class OpenAIRealtimeStreaming {
     this.speechStartedAt = null;
     this.bufferingAudio = false;
     this.keepAliveInterval = null;
+    this._onTurnSettled = null;
   }
 
   // Starts buffering audio immediately, before the WebSocket even exists —
@@ -87,6 +133,7 @@ class OpenAIRealtimeStreaming {
     const {
       apiKey,
       model,
+      language,
       preconfigured,
       inputRate,
       captureRate,
@@ -94,7 +141,7 @@ class OpenAIRealtimeStreaming {
       streamLabel,
       vadThreshold,
     } = options;
-    if (!apiKey) throw new Error(`${this.providerLabel} API key is required`);
+    if (!apiKey && !createSocket) throw new Error(`${this.providerLabel} API key is required`);
 
     if (this.isConnected || this.isConnecting) {
       debugLogger.debug(`${this.providerLabel} already connected/connecting`, this._logContext());
@@ -106,13 +153,21 @@ class OpenAIRealtimeStreaming {
     if (!this.bufferingAudio) this.beginConnecting();
 
     this.isConnecting = true;
-    this.model = model || "gpt-4o-mini-transcribe";
+    this.model = model || DEFAULT_OPENAI_REALTIME_MODEL;
+    this.language = normalizeLanguage(language, this.model);
     this.preconfigured = !!preconfigured;
+    this.managed = options.mode === "enterprise";
+    this.protocol = options.protocol ?? "openai-transcription-ga";
+    this.connectTimeoutMs = options.connectTimeoutMs ?? WEBSOCKET_TIMEOUT_MS;
+    this.sessionMaxMs = options.sessionMaxMs ?? SESSION_PREEMPT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs;
     this.inputRate = inputRate || SAMPLE_RATE;
     this.captureRate = captureRate || this.inputRate;
     this.streamLabel = streamLabel || null;
     this.vadThreshold = vadThreshold ?? DEFAULT_VAD_THRESHOLD;
     this.completedSegments = [];
+    this.pendingTranscriptions = new Set();
+    this.serverAcksCommits = false;
     this.currentPartial = "";
     this.audioBytesSent = 0;
     this.speechStartedAt = null;
@@ -120,20 +175,30 @@ class OpenAIRealtimeStreaming {
     this._vadEventCount = 0;
     this._sessionExpired = false;
     this._connectionLossNotified = false;
+    this._setupError = null;
+    this._usesSocketFactory = Boolean(createSocket);
 
     const url = "wss://api.openai.com/v1/realtime?intent=transcription";
     debugLogger.debug(`${this.providerLabel} connecting`, this._logContext({ model: this.model }));
 
     // Attested providers (Tinfoil) supply their socket via an async factory.
     let ws;
+    const setupController = new AbortController();
+    this._socketSetupAbort = setupController;
     try {
       ws = createSocket
-        ? await createSocketWithTimeout(createSocket, WEBSOCKET_TIMEOUT_MS)
+        ? await createSocketWithTimeout(createSocket, this.connectTimeoutMs, setupController)
         : new WebSocket(url, { headers: { Authorization: `Bearer ${apiKey}` } });
+      if (setupController.signal.aborted) {
+        ws.close();
+        setupController.signal.throwIfAborted();
+      }
     } catch (err) {
       this.isConnecting = false;
       this.cleanup();
-      throw err;
+      throw this._safeError(tagWebSocketError(err));
+    } finally {
+      if (this._socketSetupAbort === setupController) this._socketSetupAbort = null;
     }
 
     return new Promise((resolve, reject) => {
@@ -143,20 +208,28 @@ class OpenAIRealtimeStreaming {
       this.connectionTimeout = setTimeout(() => {
         this.isConnecting = false;
         this.cleanup();
-        reject(new Error(`${this.providerLabel} connection timeout`));
-      }, WEBSOCKET_TIMEOUT_MS);
+        reject(this._setupError ?? connectTimeoutError(`${this.providerLabel} connection timeout`));
+      }, this.connectTimeoutMs);
 
       this.ws = ws;
+      // A socket this client already let go of (a cancelled or timed-out connect)
+      // still reports its own events; none may reach the callbacks.
+      const socket = ws;
 
       this.ws.on("open", () => {
+        if (this.ws !== socket) return;
         debugLogger.debug(`${this.providerLabel} WebSocket opened`, this._logContext());
       });
 
       this.ws.on("message", (data) => {
+        if (this.ws !== socket) return;
         this.handleMessage(data);
       });
 
       this.ws.on("error", (error) => {
+        if (this.ws !== socket) return;
+        // Tagged before an enterprise session hides the message that identifies it.
+        error = this._safeError(tagWebSocketError(error));
         const wasActive = this.isConnected;
         debugLogger.error(
           `${this.providerLabel} WebSocket error`,
@@ -165,7 +238,7 @@ class OpenAIRealtimeStreaming {
         this.isConnecting = false;
         this.cleanup();
         if (this.pendingReject) {
-          this.pendingReject(error);
+          this.pendingReject(this._setupError ?? error);
           this.pendingReject = null;
           this.pendingResolve = null;
         }
@@ -177,18 +250,20 @@ class OpenAIRealtimeStreaming {
       });
 
       this.ws.on("close", (code, reason) => {
+        if (this.ws !== socket) return;
         const wasActive = this.isConnected;
         this.isConnecting = false;
         debugLogger.debug(
           `${this.providerLabel} WebSocket closed`,
           this._logContext({
             code,
-            reason: reason?.toString(),
+            reason: this.managed ? undefined : reason?.toString(),
             wasActive,
           })
         );
         if (this.pendingReject) {
-          this.pendingReject(new Error(`WebSocket closed before ready (code: ${code})`));
+          const error = closedBeforeReady(`WebSocket closed before ready (code: ${code})`, code);
+          this.pendingReject(this._setupError ?? error);
           this.pendingReject = null;
           this.pendingResolve = null;
         }
@@ -206,6 +281,7 @@ class OpenAIRealtimeStreaming {
       const event = JSON.parse(data.toString());
 
       switch (event.type) {
+        case "transcription_session.created":
         case "session.created": {
           if (this.preconfigured) {
             // Server-side ephemeral token already configured the session;
@@ -213,6 +289,9 @@ class OpenAIRealtimeStreaming {
             // Echo the server's VAD + format — the only place preconfigured
             // (cloud) session settings ever appear in field logs.
             const sessionInput = event.session?.audio?.input;
+            // The server picks the managed model when it mints the secret; the
+            // session echo is where the client learns which one it got.
+            this.model = sessionInput?.transcription?.model ?? this.model;
             debugLogger.debug(
               `${this.providerLabel} session created (preconfigured)`,
               this._logContext({
@@ -228,34 +307,46 @@ class OpenAIRealtimeStreaming {
               `${this.providerLabel} session created, sending configuration`,
               this._logContext({
                 model: this.model,
+                language: this.language,
                 vadThreshold: this.vadThreshold,
               })
             );
             if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
             this.ws.send(
-              JSON.stringify({
-                type: "session.update",
-                session: {
-                  type: "transcription",
-                  audio: {
-                    input: {
-                      format: { type: "audio/pcm", rate: this.inputRate },
-                      transcription: { model: this.model },
-                      turn_detection: {
-                        type: "server_vad",
-                        threshold: this.vadThreshold,
-                        silence_duration_ms: 600,
-                        prefix_padding_ms: 500,
+              JSON.stringify(
+                this.protocol === "openai-transcription-preview"
+                  ? {
+                      type: "transcription_session.update",
+                      session: {
+                        input_audio_format: "pcm16",
+                        input_audio_transcription: this.language
+                          ? { model: this.model, language: this.language }
+                          : { model: this.model },
+                        turn_detection: turnDetectionFor(this.model, this.vadThreshold),
                       },
-                    },
-                  },
-                },
-              })
+                    }
+                  : {
+                      type: "session.update",
+                      session: {
+                        type: "transcription",
+                        audio: {
+                          input: {
+                            format: { type: "audio/pcm", rate: this.inputRate },
+                            transcription: this.language
+                              ? { model: this.model, language: this.language }
+                              : { model: this.model },
+                            turn_detection: turnDetectionFor(this.model, this.vadThreshold),
+                          },
+                        },
+                      },
+                    }
+              )
             );
           }
           break;
         }
 
+        case "transcription_session.updated":
         case "session.updated": {
           if (this.pendingResolve) {
             debugLogger.debug(
@@ -306,6 +397,8 @@ class OpenAIRealtimeStreaming {
               })
             );
           }
+          this.pendingTranscriptions.delete(event.item_id);
+          this._onTurnSettled?.();
           break;
         }
 
@@ -317,9 +410,13 @@ class OpenAIRealtimeStreaming {
             `${this.providerLabel} turn transcription failed`,
             this._logContext({
               itemId: event.item_id,
-              error: event.error?.message || event.error?.code || null,
+              error: this.managed
+                ? "Enterprise realtime transcription failed"
+                : event.error?.message || event.error?.code || null,
             })
           );
+          this.pendingTranscriptions.delete(event.item_id);
+          this._onTurnSettled?.();
           break;
         }
 
@@ -328,20 +425,25 @@ class OpenAIRealtimeStreaming {
           this.speechStartedCount++;
           this._logVadEvent(event.type);
           break;
-        case "input_audio_buffer.speech_stopped":
         case "input_audio_buffer.committed":
+          this.serverAcksCommits = true;
+          if (event.item_id) this.pendingTranscriptions.add(event.item_id);
+          this._onTurnSettled?.("committed");
+          this._logVadEvent(event.type);
+          break;
+        case "input_audio_buffer.speech_stopped":
           this._logVadEvent(event.type);
           break;
 
         case "error": {
           const errCode = event.error?.code;
-          const errMsg = event.error?.message || `${this.providerLabel} error`;
+          const rawMessage = event.error?.message || `${this.providerLabel} error`;
           // Only consumers that attach onSessionExpired (meetings) get the
           // reconnect path; others (dictation) keep the onError/onSessionEnd flow.
           if (errCode === "session_expired" && this.onSessionExpired) {
             debugLogger.warn(
               `${this.providerLabel} session expired`,
-              this._logContext({ message: errMsg })
+              this._logContext({ message: this.managed ? "Session expired" : rawMessage })
             );
             this._sessionExpired = true;
             this.onSessionExpired({ proactive: false });
@@ -349,25 +451,46 @@ class OpenAIRealtimeStreaming {
           }
           const isEmptyBuffer =
             errCode === "input_audio_buffer_commit_empty" ||
-            errMsg.includes("buffer too small") ||
-            errMsg.includes("commit_empty");
+            rawMessage.includes("buffer too small") ||
+            rawMessage.includes("commit_empty");
+          const errMsg = this.managed
+            ? isEmptyBuffer
+              ? "input_audio_buffer_commit_empty"
+              : i18nMain.t("notes.upload.transcriptionFailed")
+            : rawMessage;
           if (isEmptyBuffer) {
             debugLogger.debug(
               `${this.providerLabel} empty buffer (server VAD already committed)`,
               this._logContext({
-                code: errCode,
+                code: this.managed ? "input_audio_buffer_commit_empty" : errCode,
               })
             );
           } else {
             debugLogger.error(
               `${this.providerLabel} error event`,
               this._logContext({
-                code: errCode,
+                code: this.managed ? undefined : errCode,
                 message: errMsg,
               })
             );
           }
-          this.onError?.(new Error(errMsg));
+          const error = new Error(errMsg);
+          if (this.pendingReject && !isEmptyBuffer) {
+            if (this.preconfigured || !this._usesSocketFactory) {
+              // Nothing is sent before a preconfigured session is ready, and OpenAI
+              // refuses a session.update whole, so this session will never be ready.
+              this.pendingReject(error);
+              this.pendingReject = null;
+              this.pendingResolve = null;
+              this.cleanup();
+            } else {
+              // An OpenAI-compatible server may refuse one field and apply the rest.
+              // If it never becomes ready, its own error explains why, not a timeout.
+              this._setupError ??= error;
+            }
+            break;
+          }
+          this.onError?.(error);
           break;
         }
 
@@ -377,9 +500,19 @@ class OpenAIRealtimeStreaming {
     } catch (err) {
       debugLogger.error(
         `${this.providerLabel} message parse error`,
-        this._logContext({ error: err.message })
+        this._logContext({ error: this._safeError(err).message })
       );
     }
+  }
+
+  _safeError(error) {
+    if (!this.managed || error.messageKey) return error;
+    return Object.assign(new Error(i18nMain.t("notes.upload.transcriptionFailed")), {
+      code: /^Unexpected server response: (401|403)$/.test(error.message)
+        ? "MANAGED_AUTH_REJECTED"
+        : error.code,
+      ...(error.networkCode && { networkCode: error.networkCode }),
+    });
   }
 
   // Unlabelled sockets (dictation) keep their pre-label log shape exactly.
@@ -405,6 +538,7 @@ class OpenAIRealtimeStreaming {
   }
 
   _markConnected() {
+    this._setupError = null;
     this.isConnected = true;
     this.isConnecting = false;
     clearTimeout(this.connectionTimeout);
@@ -436,7 +570,7 @@ class OpenAIRealtimeStreaming {
         this._logContext()
       );
       this.onSessionExpired?.({ proactive: true });
-    }, SESSION_PREEMPT_MS);
+    }, this.sessionMaxMs ?? SESSION_PREEMPT_MS);
   }
 
   // A warm connection sits idle between dictations for up to 5 minutes and is
@@ -453,30 +587,35 @@ class OpenAIRealtimeStreaming {
       socket.isAlive = true;
     });
 
-    this.keepAliveInterval = setInterval(() => {
-      if (socket !== this.ws || socket.readyState !== WebSocket.OPEN) {
-        this.stopKeepAlive();
-        return;
-      }
-      if (socket.isAlive === false) {
-        debugLogger.debug(
-          `${this.providerLabel} keep-alive missed pong, terminating stale connection`,
-          this._logContext()
-        );
-        socket.terminate();
-        return;
-      }
-      socket.isAlive = false;
-      try {
-        socket.ping();
-      } catch (err) {
-        debugLogger.debug(
-          `${this.providerLabel} keep-alive ping failed`,
-          this._logContext({ error: err.message })
-        );
-        socket.terminate();
-      }
-    }, KEEPALIVE_INTERVAL_MS);
+    this.keepAliveInterval = setInterval(
+      () => {
+        if (socket !== this.ws || socket.readyState !== WebSocket.OPEN) {
+          this.stopKeepAlive();
+          return;
+        }
+        if (socket.isAlive === false) {
+          debugLogger.debug(
+            `${this.providerLabel} keep-alive missed pong, terminating stale connection`,
+            this._logContext()
+          );
+          socket.terminate();
+          return;
+        }
+        socket.isAlive = false;
+        try {
+          socket.ping();
+        } catch (err) {
+          debugLogger.debug(
+            `${this.providerLabel} keep-alive ping failed`,
+            this._logContext({ error: this._safeError(err).message })
+          );
+          socket.terminate();
+        }
+      },
+      this.idleTimeoutMs
+        ? Math.min(KEEPALIVE_INTERVAL_MS, Math.floor(this.idleTimeoutMs / 2))
+        : KEEPALIVE_INTERVAL_MS
+    );
   }
 
   stopKeepAlive() {
@@ -542,6 +681,7 @@ class OpenAIRealtimeStreaming {
   }
 
   async disconnect({ commit = true } = {}) {
+    this._socketSetupAbort?.abort();
     debugLogger.debug(
       `${this.providerLabel} disconnect`,
       this._logContext({
@@ -553,6 +693,16 @@ class OpenAIRealtimeStreaming {
         readyState: this.ws?.readyState,
       })
     );
+
+    if (this.pendingReject) {
+      this.pendingReject(new Error("Realtime connection cancelled"));
+      this.pendingReject = null;
+      this.pendingResolve = null;
+      this.isDisconnecting = true;
+      this.cleanup();
+      this.isDisconnecting = false;
+      return { text: this.getFullTranscript() };
+    }
 
     if (!this.ws) return { text: this.getFullTranscript() };
 
@@ -567,28 +717,39 @@ class OpenAIRealtimeStreaming {
 
     if (this.ws.readyState === WebSocket.OPEN) {
       if (commit && this.audioBytesSent > 0) {
-        const prevOnFinal = this.onFinalTranscript;
         const prevOnError = this.onError;
+        const timeoutMs = isLiveTranscribe(this.model)
+          ? LIVE_TRANSCRIBE_COMMIT_TIMEOUT_MS
+          : DISCONNECT_TIMEOUT_MS;
 
         await new Promise((resolve) => {
+          const done = () => {
+            clearTimeout(tid);
+            this._onTurnSettled = null;
+            this.onError = prevOnError;
+            resolve();
+          };
+
           const tid = setTimeout(() => {
             debugLogger.debug(
               `${this.providerLabel} commit timeout, using accumulated text`,
               this._logContext()
             );
-            resolve();
-          }, DISCONNECT_TIMEOUT_MS);
-
-          const done = () => {
-            clearTimeout(tid);
-            this.onFinalTranscript = prevOnFinal;
-            this.onError = prevOnError;
-            resolve();
-          };
-
-          this.onFinalTranscript = (text) => {
-            prevOnFinal?.(text);
             done();
+          }, timeoutMs);
+
+          // VAD can have several committed turns still transcribing. A terminal
+          // event ends the wait only after all known items have settled and,
+          // since an earlier turn can finish before our commit lands, after
+          // the server acks that commit. Servers that never send `committed`
+          // (Tinfoil) settle on the terminal event alone.
+          let commitAcknowledged = false;
+          this._onTurnSettled = (reason) => {
+            if (reason === "committed") commitAcknowledged = true;
+            const acknowledged = commitAcknowledged || !this.serverAcksCommits;
+            if (reason === "closed" || (acknowledged && !this.pendingTranscriptions.size)) {
+              done();
+            }
           };
 
           this.onError = (err) => {
@@ -596,7 +757,7 @@ class OpenAIRealtimeStreaming {
               err?.message?.includes("buffer too small") ||
               err?.message?.includes("commit_empty")
             ) {
-              done();
+              this._onTurnSettled?.("committed");
             } else {
               prevOnError?.(err);
             }
@@ -610,7 +771,7 @@ class OpenAIRealtimeStreaming {
         });
       }
 
-      this.ws.close();
+      this.ws?.close();
     }
 
     const result = { text: this.getFullTranscript() };
@@ -620,11 +781,15 @@ class OpenAIRealtimeStreaming {
   }
 
   cleanup() {
+    this._socketSetupAbort?.abort();
+    this._socketSetupAbort = null;
     clearTimeout(this.connectionTimeout);
     this.connectionTimeout = null;
     clearTimeout(this._sessionTimer);
     this._sessionTimer = null;
     this.stopKeepAlive();
+    // A socket that dies mid-commit can never deliver the turn.
+    this._onTurnSettled?.("closed");
 
     if (this.ws) {
       try {
@@ -640,3 +805,4 @@ class OpenAIRealtimeStreaming {
 }
 
 module.exports = OpenAIRealtimeStreaming;
+module.exports.normalizeLanguage = normalizeLanguage;

@@ -1,4 +1,6 @@
+import { getRegistryData } from "../../models/registryData.js";
 import { getModelFamilyConstraints } from "./modelFamilyConstraints";
+import { matchesHost } from "../../utils/urlUtils";
 
 /**
  * Per-provider dialects for turning a model's thinking off. Model-family
@@ -15,38 +17,53 @@ export interface EndpointDialect {
 
 /** Custom endpoints that need their own request shape, recognised by host. */
 export function detectEndpointDialect(baseUrl: string | null | undefined): EndpointDialect | null {
-  if (!baseUrl) return null;
-
-  let host: string;
-  try {
-    const normalized = baseUrl.includes("://") ? baseUrl : `https://${baseUrl}`;
-    host = new URL(normalized).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-
-  if (host === "mistral.ai" || host.endsWith(".mistral.ai")) {
+  if (matchesHost(baseUrl, "mistral.ai")) {
     return { key: "mistral", tokenParam: "max_tokens", supportsTemperature: true };
   }
-  if (host === "deepseek.com" || host.endsWith(".deepseek.com")) {
+  if (matchesHost(baseUrl, "deepseek.com")) {
     return { key: "deepseek", tokenParam: "max_tokens", supportsTemperature: true };
   }
-  if (host === "cerebras.ai" || host.endsWith(".cerebras.ai")) {
+  if (matchesHost(baseUrl, "cerebras.ai")) {
     return { key: "cerebras", tokenParam: "max_tokens", supportsTemperature: true };
   }
 
   return null;
 }
 
+// The floor a catalog entry declares for itself, for Gemini's native thinking config. It
+// lets a model added through the registry work without an app release.
+export function geminiCatalogThinkingFloor(
+  model: string
+):
+  | { thinkingLevel: "minimal" | "low"; includeThoughts: false }
+  | { thinkingBudget: number; includeThoughts: false }
+  | undefined {
+  const floor = getRegistryData()
+    .cloudProviders.find((provider) => provider.id === "gemini")
+    ?.models.find((entry) => entry.id === model)?.thinkingFloor;
+  if (!floor) return undefined;
+  return "level" in floor
+    ? { thinkingLevel: floor.level, includeThoughts: false }
+    : { thinkingBudget: floor.budget, includeThoughts: false };
+}
+
 export function suppressThinking(
   requestBody: Record<string, unknown>,
   providerKey: string,
-  model: string
+  model: string,
+  endpoint?: string
 ): void {
-  const family = getModelFamilyConstraints(model);
+  const family = getModelFamilyConstraints(model, endpoint);
 
   if (providerKey === "gemini") {
-    requestBody.reasoning_effort = "minimal";
+    const floor = geminiCatalogThinkingFloor(model);
+    // This dialect has no budget field. "low" is its smallest effort that a model with a
+    // budget floor accepts.
+    requestBody.reasoning_effort = floor
+      ? "thinkingLevel" in floor
+        ? floor.thinkingLevel
+        : "low"
+      : (family?.reasoningEffort?.suppressValue ?? "minimal");
     return;
   }
 

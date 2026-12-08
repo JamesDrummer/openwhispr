@@ -1,13 +1,14 @@
 import {
+  resolveAgentImageTarget,
   resolveDictationAgentDisplayProvider,
   resolveDictationAgentProvider,
   resolveDictationAgentReachability,
   resolveModeProvider,
   resolveModeReachability,
 } from "./dictationRouting.js";
-import { isProviderValidForMode } from "../models/ModelRegistry";
+import { getCloudModel, isProviderValidForMode } from "../models/ModelRegistry";
 import { getManagedScopeResolution } from "../stores/enterpriseIdentityStore";
-import { selectResolvedLLMConfig } from "../stores/settingsStore";
+import { selectIsCloudDictationAgentMode, selectResolvedLLMConfig } from "../stores/settingsStore";
 import { inheritsFallbackEndpoint } from "./reasoningRouting.js";
 
 // The dictation agent's inference scope, shared by the dictation route in
@@ -19,15 +20,18 @@ import { inheritsFallbackEndpoint } from "./reasoningRouting.js";
 // running the instruction.
 export function resolveDictationAgentInference(settings, { isCloudAgent = false } = {}) {
   const managed = getManagedScopeResolution("dictationAgent", settings.enterpriseSetupMode);
-  if (managed.kind === "managed") {
+  // A held managed scope is still this command's route: it reaches
+  // ReasoningService, which reports why, instead of being pasted as dictation.
+  if (managed.kind === "managed" || managed.kind === "error") {
     return {
       reachable: settings.useDictationAgent,
-      model: managed.model,
-      displayProvider: managed.provider,
+      model: managed.kind === "managed" ? managed.model : "",
+      displayProvider: managed.kind === "managed" ? managed.provider : "enterprise",
       config: {
         inferenceScope: /** @type {const} */ ("dictationAgent"),
-        provider: managed.provider,
+        provider: managed.kind === "managed" ? managed.provider : undefined,
         disableThinking: settings.dictationAgentDisableThinking,
+        reasoningEffort: settings.dictationAgentReasoningEffort,
       },
     };
   }
@@ -67,6 +71,7 @@ export function resolveDictationAgentInference(settings, { isCloudAgent = false 
       customApiKey:
         isCustom || isSelfHosted ? settings.dictationAgentCustomApiKey || undefined : undefined,
       disableThinking: settings.dictationAgentDisableThinking,
+      reasoningEffort: settings.dictationAgentReasoningEffort,
     },
   };
 }
@@ -77,6 +82,18 @@ export function resolveDictationAgentInference(settings, { isCloudAgent = false 
 // once the user has actually chosen a target — an inherited config is the
 // agent scope, which the base routing rules already cover.
 export function resolveDictationAgentVisionInference(settings, { isSignedIn = false } = {}) {
+  const managed = getManagedScopeResolution("dictationAgent", settings.enterpriseSetupMode);
+  if (managed.kind === "managed" && managed.provider === "anthropic") {
+    return {
+      active: false,
+      mode: "enterprise",
+      model: managed.model,
+      config: {
+        inferenceScope: /** @type {const} */ ("dictationAgent"),
+        provider: managed.provider,
+      },
+    };
+  }
   const resolved = selectResolvedLLMConfig(settings, "dictationAgentVision");
   const mode = resolved.mode;
   const isCloud = isSignedIn && mode === "openwhispr" && resolved.cloudMode === "openwhispr";
@@ -106,6 +123,7 @@ export function resolveDictationAgentVisionInference(settings, { isSignedIn = fa
       !!settings.useDictationAgentVisionModel &&
       chosen &&
       resolveModeReachability({ mode, provider, model, isCloud, isSelfHosted: false }),
+    mode,
     // Cloud picks the model server-side from its vision chain.
     model: isCloud ? "" : model,
     config: {
@@ -116,6 +134,95 @@ export function resolveDictationAgentVisionInference(settings, { isSignedIn = fa
       baseUrl: isCustom ? resolved.cloudBaseUrl || undefined : undefined,
       customApiKey: isCustom ? customApiKey || undefined : undefined,
       disableThinking: resolved.disableThinking,
+      reasoningEffort: resolved.reasoningEffort,
     },
+  };
+}
+
+/**
+ * What a chat conversation streams on, and whether its screenshot rides along.
+ *
+ * Typed chat surfaces resolve the Chat scope. The agent window resolves
+ * the Voice Assistant scope — the tab that also governs selection edits — so the
+ * model picked there answers spoken commands; while that scope is unreachable
+ * (assistant toggled off, a BYOK mode with no model) the window falls back to
+ * Chat, its previous home. Profiles from before onboarding fanned selections out
+ * are seeded from Chat on upgrade (settingsStore), so the fallback is not what
+ * keeps them off the cloud default. An assistant whose local model the org blocked
+ * is not merely unreachable: it stays on its own scope, and is refused there,
+ * since Chat (or its vision override) could carry the request to a remote model.
+ *
+ * Screenshots follow the dictation route's rules (resolveAgentImageTarget): a
+ * configured vision override is trusted to see images and swapped in; an
+ * override that cannot drops the screenshot rather than redirecting it to a
+ * model the user did not choose; the base scope attaches only where its
+ * provider is image-wired and the registry says its model has vision, or on
+ * OpenWhispr Cloud, which vision-routes server-side.
+ *
+ * `isProviderImageWired` is injected: the provider registry reads Vite env at
+ * load, which this helper's callers and tests do not all have.
+ *
+ * @param {import("../stores/settingsStore").SettingsState} settings
+ * @param {{
+ *   inferenceScope?: "chatIntelligence" | "dictationAgent",
+ *   hasScreenContext?: boolean,
+ *   isProviderImageWired?: (providerId: string | undefined) => boolean,
+ * }} [options]
+ * @returns {{
+ *   config: import("../stores/settingsStore").ResolvedLLMConfig,
+ *   attachScreenContext: boolean,
+ * }}
+ */
+export function resolveChatStreamingInference(
+  settings,
+  {
+    inferenceScope = "chatIntelligence",
+    hasScreenContext = false,
+    isProviderImageWired = () => false,
+  } = {}
+) {
+  const agentPolicyBlocked =
+    inferenceScope === "dictationAgent" &&
+    !!settings.useDictationAgent &&
+    !!settings.policyBlockedLocalScopes?.includes("dictationAgent");
+  const onAgentScope =
+    agentPolicyBlocked ||
+    (inferenceScope === "dictationAgent" &&
+      resolveDictationAgentInference(settings, {
+        isCloudAgent: selectIsCloudDictationAgentMode(settings),
+      }).reachable);
+  const config = selectResolvedLLMConfig(
+    settings,
+    onAgentScope ? "dictationAgent" : "chatIntelligence"
+  );
+  const isCloud = !!settings.isSignedIn && config.mode === "openwhispr";
+  const vision =
+    onAgentScope && !agentPolicyBlocked && hasScreenContext
+      ? resolveDictationAgentVisionInference(settings, { isSignedIn: !!settings.isSignedIn })
+      : null;
+
+  const { attach, useVisionOverride } = resolveAgentImageTarget({
+    hasScreenContext,
+    visionOverrideActive: !!vision?.active,
+    visionProviderImageWired: isProviderImageWired(vision?.config.provider),
+    baseProviderImageWired: isProviderImageWired(
+      resolveModeProvider({ isCloud, mode: config.mode, provider: config.provider })
+    ),
+    isCloudAgent: isCloud,
+    baseModelSupportsVision: !!getCloudModel(config.model, config.provider)?.supportsVision,
+  });
+  if (!useVisionOverride) return { config, attachScreenContext: attach };
+  return {
+    config: {
+      scope: "dictationAgentVision",
+      mode: vision.mode,
+      provider: vision.config.provider,
+      model: vision.model,
+      cloudBaseUrl: vision.config.baseUrl,
+      customApiKey: vision.config.customApiKey,
+      disableThinking: vision.config.disableThinking,
+      reasoningEffort: vision.config.reasoningEffort,
+    },
+    attachScreenContext: true,
   };
 }

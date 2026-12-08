@@ -1,4 +1,4 @@
-import type { ManagedEnterpriseConfig } from "../types/enterpriseIdentity";
+import type { ManagedEnterpriseConfig, ManagedEnterpriseScope } from "../types/enterpriseIdentity";
 
 export interface ManagedEnterpriseConfigResult {
   success: boolean;
@@ -10,6 +10,7 @@ export interface ManagedEnterpriseConfigResult {
   code?: string;
   error?: string;
   enforcementRequired?: boolean;
+  enforcedScopes?: ManagedEnterpriseScope[];
 }
 
 export async function getManagedEnterpriseConfig(
@@ -27,9 +28,23 @@ export async function getManagedEnterpriseConfig(
       error: "Managed enterprise AI requires a newer version of OpenWhispr.",
     };
   }
-  return request(accountId, workspaceId, authGeneration, forceRefresh);
+  // The IPC boundary type carries scope names as bare strings (see
+  // src/types/electron.ts); the main process only ever populates them from
+  // ManagedEnterpriseScope values (see managedScopesForConfig).
+  return request(
+    accountId,
+    workspaceId,
+    authGeneration,
+    forceRefresh
+  ) as Promise<ManagedEnterpriseConfigResult>;
 }
 
-export function clearManagedEnterpriseIdentity(): void {
-  void window.electronAPI?.clearManagedEnterpriseIdentity?.();
+// `next` is the scope the renderer is moving to; main ends enterprise audio
+// that belongs to another one.
+export type ClearEnterpriseIdentityOptions = {
+  next?: { accountId: string; workspaceId: string | null };
+};
+
+export function clearManagedEnterpriseIdentity(options?: ClearEnterpriseIdentityOptions): void {
+  void window.electronAPI?.clearManagedEnterpriseIdentity?.(options);
 }

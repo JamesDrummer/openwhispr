@@ -21,11 +21,6 @@ const { SILENCE_WINDOW_MS, FAST_SILENCE_MS, OWNERSHIP_MIN_ACTIVE_MS, OWNERSHIP_C
   createMeetingAutoEndController;
 
 const TICK_MS = 1000;
-const {
-  AUTO_END_RESTART_WINDOW_MS: RESTART_WINDOW_MS,
-  AUTO_END_RESTART_GRACE_MS,
-  AUTO_END_RESTART_CLAIM_MS,
-} = MeetingDetectionEngine;
 
 const createClock = () => {
   let now = 10_000;
@@ -119,19 +114,9 @@ function createEngine(windowManagerOverrides = {}) {
   const clock = createClock();
   const audioActivityDetector = new FakeAudioActivityDetector();
   const meetingProcessDetector = new FakeMeetingProcessDetector();
-  const autoEndNotifications = [];
-  const dismissedAutoEndNotifications = [];
   const shownNotifications = [];
-  const overlayWebContents = { kind: "meeting-notification" };
   const windowManager = {
     notificationPrefs: {},
-    showMeetingAutoEndNotification: async (notification) => {
-      autoEndNotifications.push(notification);
-      return true;
-    },
-    dismissMeetingAutoEndNotification: (sessionId) =>
-      dismissedAutoEndNotifications.push(sessionId),
-    isMeetingNotificationSender: (sender) => sender === overlayWebContents,
     showMeetingNotification: (notification) => shownNotifications.push(notification),
     ...windowManagerOverrides,
   };
@@ -158,13 +143,10 @@ function createEngine(windowManagerOverrides = {}) {
 
   return {
     audioActivityDetector,
-    autoEndNotifications,
     clock,
-    dismissedAutoEndNotifications,
     engine,
     meetingProcessDetector,
     micState,
-    overlayWebContents,
     owner,
     shownNotifications,
   };
@@ -182,7 +164,7 @@ async function triggerOwnershipStop(engineHarness, ownerWebContents) {
   engineHarness.clock.advance(OWNERSHIP_CONFIRM_MS);
 }
 
-test("detection prompts retain their existing payload with a detection discriminator", () => {
+test("detection prompts carry the detection payload", () => {
   const { engine, shownNotifications } = createEngine();
   const event = {
     id: "calendar-1",
@@ -194,7 +176,6 @@ test("detection prompts retain their existing payload with a detection discrimin
 
   assert.deepEqual(shownNotifications, [
     {
-      kind: "detection",
       detectionId: "calendar:calendar-1",
       source: "calendar",
       key: "calendar-1",
@@ -276,7 +257,7 @@ test("does not arm auto-end until system audio capture is confirmed", async () =
   harness.engine.stop();
 });
 
-test("reliable mic release requests an immediate stop without showing the recovery notice", async () => {
+test("reliable mic release requests an immediate stop", async () => {
   const harness = createEngine();
   const messages = [];
 
@@ -288,21 +269,22 @@ test("reliable mic release requests an immediate stop without showing the recove
       payload: { sessionId: "meeting-1", reason: "mic-released" },
     },
   ]);
-  assert.deepEqual(harness.autoEndNotifications, []);
   harness.engine.stop();
 });
 
 test("system activity from meeting chunks defers ownership stop until quiet", async () => {
   const harness = createEngine();
   const messages = [];
+  const ownerWebContents = harness.owner(messages);
 
   await harness.engine.beginRecordingSession({
     sessionId: "meeting-1",
     autoEndEligible: true,
-    ownerWebContents: harness.owner(messages),
+    ownerWebContents,
     systemAudioAvailable: true,
   });
   harness.clock.advance(OWNERSHIP_MIN_ACTIVE_MS);
+  harness.engine.setRecordingMicMuted("meeting-1", true, ownerWebContents);
   harness.engine.recordMeetingAudioChunk("system", LOUD_CHUNK);
   harness.clock.advance(TICK_MS);
 
@@ -345,6 +327,91 @@ test("fallback silence immediately requests a scoped stop with its reason", asyn
   harness.engine.stop();
 });
 
+test("a muted mic keeps fallback silence from ending the recording", async () => {
+  const harness = createEngine();
+  const messages = [];
+  const ownerWebContents = harness.owner(messages);
+  harness.audioActivityDetector.externalMicState = {
+    reliable: true,
+    externalMicActive: false,
+  };
+
+  await harness.engine.beginRecordingSession({
+    sessionId: "meeting-1",
+    autoEndEligible: true,
+    ownerWebContents,
+    systemAudioAvailable: true,
+  });
+  assert.equal(harness.engine.setRecordingMicMuted("meeting-1", true, ownerWebContents), true);
+  harness.clock.advance(SILENCE_WINDOW_MS * 2);
+  assert.deepEqual(messages, [], "a muted mic says nothing about the room");
+
+  harness.engine.setRecordingMicMuted("meeting-1", false, ownerWebContents);
+  harness.clock.advance(SILENCE_WINDOW_MS - TICK_MS);
+  assert.deepEqual(messages, [], "muted time does not count toward fallback silence");
+  harness.clock.advance(TICK_MS);
+  assert.deepEqual(messages, [
+    {
+      channel: "meeting-auto-end-requested",
+      payload: { sessionId: "meeting-1", reason: "silence" },
+    },
+  ]);
+  harness.engine.stop();
+});
+
+test("a muted recording still ends after the last meeting process exits and system audio stays quiet", async () => {
+  const { engine, clock, owner, audioActivityDetector, meetingProcessDetector } = createEngine();
+  const messages = [];
+  const ownerWebContents = owner(messages);
+  audioActivityDetector.externalMicState = { reliable: false, externalMicActive: false };
+  await engine.beginRecordingSession({
+    sessionId: "meeting-1",
+    autoEndEligible: true,
+    ownerWebContents,
+  });
+  engine.setRecordingMicMuted("meeting-1", true, ownerWebContents);
+  await engine.setRecordingSystemAudioAvailable("meeting-1", true, ownerWebContents);
+  clock.advance(SILENCE_WINDOW_MS);
+  assert.deepEqual(messages, [], "arming auto-end preserves the existing mute");
+
+  meetingProcessDetector.detected = ["zoom"];
+  meetingProcessDetector.endProcess("zoom");
+  clock.advance(FAST_SILENCE_MS - TICK_MS);
+  engine.recordMeetingAudioChunk("system", LOUD_CHUNK);
+  clock.advance(SILENCE_WINDOW_MS * 2);
+  assert.deepEqual(messages, [], "new system audio cancels the exit evidence");
+
+  meetingProcessDetector.detected = ["teams"];
+  meetingProcessDetector.endProcess("teams");
+  clock.advance(FAST_SILENCE_MS - TICK_MS);
+  engine.setRecordingMicMuted("meeting-1", false, ownerWebContents);
+  engine.setRecordingMicMuted("meeting-1", true, ownerWebContents);
+  assert.deepEqual(messages, []);
+  clock.advance(TICK_MS);
+  assert.deepEqual(messages, [
+    {
+      channel: "meeting-auto-end-requested",
+      payload: { sessionId: "meeting-1", reason: "process-exit" },
+    },
+  ]);
+  engine.stop();
+});
+
+test("mic mute from another session or window is refused", async () => {
+  const harness = createEngine();
+  const ownerWebContents = harness.owner([]);
+  await harness.engine.beginRecordingSession({
+    sessionId: "meeting-1",
+    autoEndEligible: true,
+    ownerWebContents,
+    systemAudioAvailable: true,
+  });
+
+  assert.equal(harness.engine.setRecordingMicMuted("meeting-2", true, ownerWebContents), false);
+  assert.equal(harness.engine.setRecordingMicMuted("meeting-1", true, harness.owner([])), false);
+  harness.engine.stop();
+});
+
 test("only the last tracked meeting process exiting arms the fast stop", async () => {
   const harness = createEngine();
   const messages = [];
@@ -371,192 +438,11 @@ test("only the last tracked meeting process exiting arms the fast stop", async (
   harness.engine.stop();
 });
 
-test("the recovery notice appears only after the owning renderer confirms stop completion", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  assert.deepEqual(harness.autoEndNotifications, []);
-  harness.engine.endRecordingSession("meeting-1");
-
-  assert.equal(
-    await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents),
-    true
-  );
-  assert.deepEqual(harness.autoEndNotifications, [
-    {
-      sessionId: "meeting-1",
-      reason: "mic-released",
-      expiresAt: harness.clock.now() + RESTART_WINDOW_MS,
-    },
-  ]);
-  harness.engine.stop();
-});
-
-test("stop completion rejects a stale session, wrong owner, or still-live recording", async () => {
-  const harness = createEngine();
-  const ownerWebContents = harness.owner();
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  assert.equal(await harness.engine.completeAutoEndSession("other", ownerWebContents), false);
-  assert.equal(await harness.engine.completeAutoEndSession("meeting-1", harness.owner()), false);
-  assert.equal(await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents), false);
-
-  harness.engine.endRecordingSession("meeting-1");
-  assert.equal(await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents), true);
-  harness.engine.stop();
-});
-
-test("restart response is owner-scoped, single-use, and dismisses the notice", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    true
-  );
-  assert.deepEqual(messages.at(-1), {
-    channel: "meeting-auto-end-restart-requested",
-    payload: { sessionId: "meeting-1" },
-  });
-  assert.deepEqual(harness.dismissedAutoEndNotifications, ["meeting-1"]);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  harness.engine.stop();
-});
-
-test("dismiss response clears the recovery offer without restarting", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "dismiss",
-      harness.overlayWebContents
-    ),
-    true
-  );
-  assert.equal(
-    messages.some(({ channel }) => channel === "meeting-auto-end-restart-requested"),
-    false
-  );
-  assert.deepEqual(harness.dismissedAutoEndNotifications, ["meeting-1"]);
-  harness.engine.stop();
-});
-
-test("expired, wrong-sender, and invalid auto-end responses are rejected", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-
-  assert.equal(
-    harness.engine.respondToAutoEndNotification("meeting-1", "restart", {}),
-    false
-  );
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "unknown",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  harness.clock.advance(RESTART_WINDOW_MS);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  assert.equal(
-    messages.some(({ channel }) => channel === "meeting-auto-end-restart-requested"),
-    false
-  );
-  assert.deepEqual(harness.dismissedAutoEndNotifications, ["meeting-1"]);
-  harness.engine.stop();
-});
-
-test("starting another recording invalidates an offered restart", async () => {
-  const harness = createEngine();
-  const firstOwner = harness.owner();
-  await triggerOwnershipStop(harness, firstOwner);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", firstOwner);
-
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-2",
-    autoEndEligible: true,
-    ownerWebContents: harness.owner(),
-    systemAudioAvailable: true,
-  });
-
-  assert.deepEqual(harness.dismissedAutoEndNotifications, ["meeting-1"]);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  harness.engine.stop();
-});
-
-test("notification load failure invalidates the completed restart offer", async () => {
-  const harness = createEngine({
-    showMeetingAutoEndNotification: async () => {
-      throw new Error("notification load failed");
-    },
-  });
-  const ownerWebContents = harness.owner();
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-
-  assert.equal(
-    await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents),
-    false
-  );
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  harness.engine.stop();
-});
-
 test("a legacy autoEnd preference cannot disable eligible meeting auto-end", async () => {
   const harness = createEngine();
   const messages = [];
   harness.engine.setPreferences({ audioDetection: false, processDetection: false, autoEnd: false });
-  assert.deepEqual(harness.engine.getPreferences(), {
+  assert.deepEqual(harness.engine.preferences, {
     processDetection: false,
     audioDetection: false,
   });
@@ -666,6 +552,7 @@ test("a post-dictation queue flush holds detections while the meeting session is
 test("a detection-started recording re-enables prompts once its session ends", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { audioActivityDetector, clock, engine, owner, shownNotifications } = createEngine();
+  engine.setPreferences({ audioDetection: true, processDetection: true });
   engine.setMeetingModeActive(true);
   engine.setUserRecording(true);
   await engine.beginRecordingSession({
@@ -691,6 +578,7 @@ test("a detection-started recording re-enables prompts once its session ends", a
 test("the next reminder prompts after a detection-started recording ends", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { clock, engine, owner, shownNotifications } = createEngine();
+  engine.setPreferences({ audioDetection: true, processDetection: true });
   engine.setMeetingModeActive(true);
   engine.setUserRecording(true);
   await engine.beginRecordingSession({
@@ -713,6 +601,7 @@ test("the next reminder prompts after a detection-started recording ends", async
 test("meeting mode still suppresses prompts while a detection-started recording is live", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { audioActivityDetector, clock, engine, owner, shownNotifications } = createEngine();
+  engine.setPreferences({ audioDetection: true, processDetection: true });
   engine.setMeetingModeActive(true);
   engine.setUserRecording(true);
   await engine.beginRecordingSession({
@@ -731,171 +620,6 @@ test("meeting mode still suppresses prompts while a detection-started recording 
 
   assert.equal(shownNotifications.length, 0);
   engine.stop();
-});
-
-test("an explicit restart grants the new session a grace period before auto-end can fire again", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    true
-  );
-
-  messages.length = 0;
-  harness.audioActivityDetector.externalMicState = {
-    reliable: true,
-    externalMicActive: false,
-  };
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-2",
-    autoEndEligible: true,
-    ownerWebContents,
-    systemAudioAvailable: true,
-  });
-
-  // The user just said the meeting is still live; silence alone must not
-  // immediately undo that.
-  harness.clock.advance(AUTO_END_RESTART_GRACE_MS - TICK_MS);
-  assert.deepEqual(messages, []);
-
-  harness.clock.advance(SILENCE_WINDOW_MS + TICK_MS);
-  assert.deepEqual(messages, [
-    {
-      channel: "meeting-auto-end-requested",
-      payload: { sessionId: "meeting-2", reason: "silence" },
-    },
-  ]);
-  harness.engine.stop();
-});
-
-test("the restart grace is single-use and does not leak into an unrelated later recording", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  harness.engine.respondToAutoEndNotification(
-    "meeting-1",
-    "restart",
-    harness.overlayWebContents
-  );
-
-  harness.audioActivityDetector.externalMicState = {
-    reliable: true,
-    externalMicActive: false,
-  };
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-2",
-    autoEndEligible: true,
-    ownerWebContents,
-    systemAudioAvailable: true,
-  });
-  harness.engine.endRecordingSession("meeting-2");
-
-  messages.length = 0;
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-3",
-    autoEndEligible: true,
-    ownerWebContents,
-    systemAudioAvailable: true,
-  });
-  harness.clock.advance(SILENCE_WINDOW_MS + TICK_MS);
-  assert.deepEqual(messages, [
-    {
-      channel: "meeting-auto-end-requested",
-      payload: { sessionId: "meeting-3", reason: "silence" },
-    },
-  ]);
-  harness.engine.stop();
-});
-
-test("a queued detection cannot replace a live restart offer", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  // A back-to-back meeting reminder arriving mid-recording is queued, not shown.
-  harness.engine.handleCalendarReminder({
-    id: "calendar-next",
-    summary: "Next call",
-    start_time: new Date(harness.clock.now()).toISOString(),
-  });
-  assert.deepEqual(harness.shownNotifications, []);
-
-  harness.engine.endRecordingSession("meeting-1");
-  harness.engine.setUserRecording(false);
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  assert.equal(harness.autoEndNotifications.length, 1);
-
-  // What the post-recording cooldown does when it fires 2.5s after the stop.
-  harness.engine._flushNotificationQueue();
-  assert.deepEqual(harness.shownNotifications, []);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    true
-  );
-  harness.engine.stop();
-});
-
-test("a detection queued behind a restart offer is delivered once the offer resolves", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  harness.engine.handleCalendarReminder({
-    id: "calendar-next",
-    summary: "Next call",
-    start_time: new Date(harness.clock.now()).toISOString(),
-  });
-  harness.engine.endRecordingSession("meeting-1");
-  harness.engine.setUserRecording(false);
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  harness.engine._flushNotificationQueue();
-  assert.deepEqual(harness.shownNotifications, []);
-
-  harness.engine.respondToAutoEndNotification(
-    "meeting-1",
-    "dismiss",
-    harness.overlayWebContents
-  );
-
-  assert.equal(harness.shownNotifications.length, 1);
-  assert.equal(harness.shownNotifications[0].detectionId, "calendar:calendar-next");
-  harness.engine.stop();
-});
-
-test("a recovery notice that does not report success invalidates the restart offer", async () => {
-  const harness = createEngine({ showMeetingAutoEndNotification: async () => undefined });
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-
-  assert.equal(await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents), false);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification(
-      "meeting-1",
-      "restart",
-      harness.overlayWebContents
-    ),
-    false
-  );
-  harness.engine.stop();
 });
 
 // endRecordingSession returns false only when a *different* session is live —
@@ -935,153 +659,5 @@ test("a stale end request is refused and leaves the replacement session recordin
       payload: { sessionId: "meeting-2", reason: "mic-released" },
     },
   ]);
-  harness.engine.stop();
-});
-
-// The window manager destroys a notification window on paths that cannot tell
-// the engine about it (_hideNormalAppSurfaces on re-auth, a late detection
-// response landing on a replaced card): dismissMeetingNotification() nulls its
-// window reference before close(), so the "closed" handler early-returns, and
-// it cancels the dismiss timer, so the timeout handler never runs either. The
-// offer therefore has to expire on its own clock, or it gates every meeting
-// prompt for the rest of the app session.
-test("an offer whose card vanished without notice stops gating the queue once it expires", async () => {
-  const harness = createEngine();
-  const ownerWebContents = harness.owner([]);
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  harness.engine.handleCalendarReminder({
-    id: "calendar-next",
-    summary: "Next call",
-    start_time: new Date(harness.clock.now()).toISOString(),
-  });
-  harness.engine.endRecordingSession("meeting-1");
-  harness.engine.setUserRecording(false);
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-
-  harness.engine._flushNotificationQueue();
-  assert.deepEqual(harness.shownNotifications, []);
-
-  harness.clock.advance(RESTART_WINDOW_MS + TICK_MS);
-  harness.engine._flushNotificationQueue();
-  assert.equal(harness.shownNotifications.length, 1);
-  assert.equal(harness.shownNotifications[0].detectionId, "calendar:calendar-next");
-  harness.engine.stop();
-});
-
-// No setUserRecording here: its 2.5s cooldown is itself a queue gate, and this
-// test is about the offer gate alone.
-test("an expired offer no longer queues a fresh detection", async () => {
-  const harness = createEngine();
-  const ownerWebContents = harness.owner([]);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-
-  harness.clock.advance(RESTART_WINDOW_MS + TICK_MS);
-  harness.engine.handleCalendarReminder({
-    id: "calendar-late",
-    summary: "Later call",
-    start_time: new Date(harness.clock.now()).toISOString(),
-  });
-
-  assert.equal(harness.shownNotifications.length, 1);
-  assert.equal(harness.shownNotifications[0].detectionId, "calendar:calendar-late");
-  harness.engine.stop();
-});
-
-// The renderer can drop a restart it accepted (its context died with a reload,
-// or a manual recording won the race). Main cannot see that, so the grace it
-// banks has to lapse on its own rather than waiting to be claimed by whatever
-// recording happens to start next.
-test("a restart grace nobody claims in time does not suppress a later recording", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  assert.equal(
-    harness.engine.respondToAutoEndNotification("meeting-1", "restart", harness.overlayWebContents),
-    true
-  );
-
-  // The restart never reaches startRecording; the user opens an unrelated
-  // meeting note well after the restart could plausibly have begun.
-  harness.clock.advance(AUTO_END_RESTART_CLAIM_MS + TICK_MS);
-  harness.audioActivityDetector.externalMicState = { reliable: true, externalMicActive: false };
-  messages.length = 0;
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-2",
-    autoEndEligible: true,
-    ownerWebContents,
-    systemAudioAvailable: true,
-  });
-
-  harness.clock.advance(SILENCE_WINDOW_MS + TICK_MS);
-  assert.deepEqual(messages, [
-    {
-      channel: "meeting-auto-end-requested",
-      payload: { sessionId: "meeting-2", reason: "silence" },
-    },
-  ]);
-  harness.engine.stop();
-});
-
-test("a restart claimed inside the claim window still suppresses auto-end", async () => {
-  const harness = createEngine();
-  const messages = [];
-  const ownerWebContents = harness.owner(messages);
-  await triggerOwnershipStop(harness, ownerWebContents);
-  harness.engine.endRecordingSession("meeting-1");
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  harness.engine.respondToAutoEndNotification("meeting-1", "restart", harness.overlayWebContents);
-
-  harness.clock.advance(AUTO_END_RESTART_CLAIM_MS - TICK_MS);
-  harness.audioActivityDetector.externalMicState = { reliable: true, externalMicActive: false };
-  messages.length = 0;
-  await harness.engine.beginRecordingSession({
-    sessionId: "meeting-2",
-    autoEndEligible: true,
-    ownerWebContents,
-    systemAudioAvailable: true,
-  });
-
-  harness.clock.advance(SILENCE_WINDOW_MS + TICK_MS);
-  assert.deepEqual(messages, []);
-  harness.engine.stop();
-});
-
-// A restart is the one response that deliberately skips the flush, because the
-// recording it starts gates the queue again. When it cannot be delivered at
-// all, nothing will start, so the detections held behind it have to go out.
-test("a restart that cannot reach its renderer releases the detections it was holding", async () => {
-  const harness = createEngine();
-  let ownerDestroyed = false;
-  const ownerWebContents = {
-    isDestroyed: () => ownerDestroyed,
-    send: () => {},
-  };
-  await triggerOwnershipStop(harness, ownerWebContents);
-
-  harness.engine.handleCalendarReminder({
-    id: "calendar-next",
-    summary: "Next call",
-    start_time: new Date(harness.clock.now()).toISOString(),
-  });
-  harness.engine.endRecordingSession("meeting-1");
-  harness.engine.setUserRecording(false);
-  await harness.engine.completeAutoEndSession("meeting-1", ownerWebContents);
-  harness.engine._flushNotificationQueue();
-  assert.deepEqual(harness.shownNotifications, []);
-
-  ownerDestroyed = true;
-  assert.equal(
-    harness.engine.respondToAutoEndNotification("meeting-1", "restart", harness.overlayWebContents),
-    false
-  );
-
-  assert.equal(harness.shownNotifications.length, 1);
-  assert.equal(harness.shownNotifications[0].detectionId, "calendar:calendar-next");
   harness.engine.stop();
 });

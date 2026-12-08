@@ -3,6 +3,7 @@ const path = require("path");
 const EventEmitter = require("events");
 const fs = require("fs");
 const debugLogger = require("./debugLogger");
+const { killProcess } = require("../utils/process");
 
 const POLL_INTERVAL_MS = 500;
 const INITIAL_QUERY_DELAY_MS = 500; // Wait for paste to settle in target app
@@ -10,6 +11,7 @@ const INITIAL_QUERY_RETRIES = 4; // Retry if AXValue is empty (paste not yet pro
 const INITIAL_QUERY_RETRY_DELAY_MS = 300;
 const ACTIVATE_CONFIRM_RETRIES = 6; // Poll the frontmost app until activation lands
 const ACTIVATE_CONFIRM_DELAY_MS = 25;
+const TARGET_SCRIPT_TIMEOUT_MS = 2000;
 // One dictation triggers target captures from several call sites (hotkey press,
 // toggle path, recording start) within a few hundred ms; reuse the result
 // across that burst. Kept short so back-to-back dictations in different apps
@@ -19,6 +21,13 @@ const TARGET_CAPTURE_FRESHNESS_MS = 250;
 // killed run's verdict is discarded, so a tighter timeout means the app below is
 // never learned and every read pays the full ladder.
 const SELECTED_TEXT_TIMEOUT_MS = 1600;
+// `--app-context` output keys and the context field each one fills.
+const APP_CONTEXT_FIELDS = {
+  APP_NAME: "appName",
+  BUNDLE_ID: "bundleId",
+  WINDOW_TITLE: "windowTitle",
+  URL_HOST: "urlHost",
+};
 // AXError -25212 (kAXErrorNoValue) on the focused-element read is how
 // Chromium/Electron apps respond while their AX tree is dormant, making the
 // native binary's 5-attempt retry (~1.2s) dead time on every read. A single
@@ -31,6 +40,21 @@ function isPersistentAxNoValueFailure(stderr) {
   if (text.includes("Got focused element")) return false;
   const attemptCodes = text.match(/\(error: -?\d+\)/g) || [];
   return attemptCodes.length > 0 && attemptCodes.every((code) => code === "(error: -25212)");
+}
+
+function runTargetScript(script) {
+  return new Promise((resolve) => {
+    const child = execFile("osascript", ["-l", "JavaScript", "-e", script], (error, stdout) => {
+      clearTimeout(deadline);
+      resolve(error ? null : stdout);
+    });
+    // execFile's timeout sends a signal but still waits for the child to exit.
+    // A stalled macOS service can keep osascript in the kernel after that signal.
+    const deadline = setTimeout(() => {
+      resolve(null);
+      killProcess(child, "SIGKILL");
+    }, TARGET_SCRIPT_TIMEOUT_MS);
+  });
 }
 
 // Monitoring is strictly read-only: never write AXEnhancedUserInterface (or any
@@ -134,24 +158,13 @@ class TextEditMonitor extends EventEmitter {
   /**
    * macOS: resolve the frontmost app's PID, or null if it can't be read.
    */
-  _readFrontmostPid() {
-    return new Promise((resolve) => {
-      if (process.platform !== "darwin") {
-        resolve(null);
-        return;
-      }
-      const script =
-        'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier';
-      execFile(
-        "osascript",
-        ["-l", "JavaScript", "-e", script],
-        { timeout: 2000 },
-        (err, stdout) => {
-          const pid = err ? NaN : parseInt(stdout.trim(), 10);
-          resolve(isNaN(pid) ? null : pid);
-        }
-      );
-    });
+  async _readFrontmostPid() {
+    if (process.platform !== "darwin") return null;
+    const output = await runTargetScript(
+      'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier'
+    );
+    const pid = parseInt(output, 10);
+    return Number.isNaN(pid) ? null : pid;
   }
 
   /**
@@ -160,17 +173,14 @@ class TextEditMonitor extends EventEmitter {
    * runningApplications because NSRunningApplication's PID lookup returns nil under JXA.
    */
   _activateApp(pid) {
-    return new Promise((resolve) => {
-      const script = `
+    return runTargetScript(`
         ObjC.import("AppKit");
         const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
         for (let i = 0; i < apps.count; i++) {
           const a = apps.objectAtIndex(i);
           if (a.processIdentifier === ${pid}) { a.activateWithOptions(3); break; }
         }
-      `;
-      execFile("osascript", ["-l", "JavaScript", "-e", script], { timeout: 2000 }, () => resolve());
-    });
+      `);
   }
 
   /**
@@ -189,12 +199,15 @@ class TextEditMonitor extends EventEmitter {
 
   async activatePid(pid) {
     if (process.platform !== "darwin" || !pid) return false;
-    if ((await this._readFrontmostPid()) === pid) return true;
+    const frontmostPid = await this._readFrontmostPid();
+    if (frontmostPid === pid) return true;
+    if (frontmostPid === null || (await this._activateApp(pid)) === null) return false;
 
-    await this._activateApp(pid);
     for (let i = 0; i < ACTIVATE_CONFIRM_RETRIES; i++) {
       await new Promise((resolve) => setTimeout(resolve, ACTIVATE_CONFIRM_DELAY_MS));
-      if ((await this._readFrontmostPid()) === pid) {
+      const currentPid = await this._readFrontmostPid();
+      if (currentPid === null) return false;
+      if (currentPid === pid) {
         debugLogger.debug("[TextEditMonitor] Activated target PID", { pid });
         return true;
       }
@@ -224,6 +237,13 @@ class TextEditMonitor extends EventEmitter {
             }
             if (output === "NONE:") {
               resolve({ state: "none" });
+              return;
+            }
+            // The focused element resolved but is the bare window — the
+            // dormant-Chromium signature. The selection state is unreadable,
+            // not empty; the caller's synthetic-copy fallback can still read it.
+            if (output === "UNKNOWN:") {
+              resolve({ state: "unknown" });
               return;
             }
             if (output.startsWith("SELECTED_B64:")) {
@@ -282,9 +302,6 @@ class TextEditMonitor extends EventEmitter {
           return;
         }
 
-        // The AppleScript never reports an editable caret (only the native
-        // binary emits EDITABLE_NONE:), so this fallback can read selections
-        // but never produce a caret delivery target — panel-first by design.
         const output = stdout.replace(/\n$/, "");
         if (output === "NONE:") {
           resolve({ state: "none" });
@@ -297,15 +314,23 @@ class TextEditMonitor extends EventEmitter {
     );
   }
 
-  async isFocusedEditable(target, timeoutMs = 1000) {
+  // Resolves "editable" | "not_editable" | "unknown". "unknown" is macOS-only:
+  // the dormant-Chromium signature, where accessibility cannot inspect the
+  // focused field at all. The timeout reuses SELECTED_TEXT_TIMEOUT_MS because
+  // a dormant tree's verdict only arrives after the same retry ladder.
+  async isFocusedEditable(target) {
     const resolved = this.resolveBinary();
-    if (!resolved) return false;
+    if (!resolved) return "not_editable";
 
     let args;
     if (process.platform === "darwin") {
-      const pid = target?.kind === "mac-pid" ? target.pid : this.lastTargetPid;
-      if (!pid) return false;
-      args = [...resolved.args, "--editable-target", String(pid)];
+      if (!target?.pid) return "not_editable";
+      args = [...resolved.args, "--editable-target", String(target.pid)];
+    } else if (process.platform === "linux") {
+      // The probe answers only for the target process's active window, so a
+      // target whose process can't be resolved is never a caret.
+      if (!target?.pid) return "not_editable";
+      args = [...resolved.args, "--probe-editable", String(target.pid)];
     } else {
       args = [...resolved.args, "--probe-editable"];
     }
@@ -315,8 +340,13 @@ class TextEditMonitor extends EventEmitter {
     // then emits its monitor output and keeps running — closing stdin and
     // resolving on that first line keeps the stale case a fast "not editable"
     // rather than a hang until the timeout.
+    const toVerdict = (line) =>
+      line === "EDITABLE" ? "editable" : line === "UNKNOWN" ? "unknown" : "not_editable";
     return new Promise((resolve) => {
-      const child = spawn(resolved.command, args, { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(resolved.command, args, {
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      });
       let buffered = "";
       let settled = false;
       const settle = (verdict) => {
@@ -328,16 +358,16 @@ class TextEditMonitor extends EventEmitter {
         } catch {}
         resolve(verdict);
       };
-      const timer = setTimeout(() => settle(false), timeoutMs);
+      const timer = setTimeout(() => settle("not_editable"), SELECTED_TEXT_TIMEOUT_MS);
       child.stdin.on("error", () => {});
       child.stdin.end();
       child.stdout.on("data", (data) => {
         buffered += data.toString();
         const newline = buffered.indexOf("\n");
-        if (newline !== -1) settle(buffered.slice(0, newline).trim() === "EDITABLE");
+        if (newline !== -1) settle(toVerdict(buffered.slice(0, newline).trim()));
       });
-      child.on("error", () => settle(false));
-      child.on("close", () => settle(buffered.trim() === "EDITABLE"));
+      child.on("error", () => settle("not_editable"));
+      child.on("close", () => settle(toVerdict(buffered.trim())));
     });
   }
 
@@ -383,6 +413,38 @@ class TextEditMonitor extends EventEmitter {
 
     this._windowBounds = { pid, bounds, at: Date.now() };
     return bounds;
+  }
+
+  /**
+   * macOS: the target app's name and bundle id, its focused window's title and,
+   * for a browser page, the URL's host. Feeds the Tone & Style classifier; any
+   * part the helper can't read is missing, and nothing read resolves to null.
+   * The name comes first, so a run killed while accessibility hangs still
+   * names the app.
+   */
+  async getAppContext(pid, timeoutMs = 1000) {
+    if (process.platform !== "darwin" || !pid) return null;
+    const resolved = this.resolveBinary();
+    if (!resolved) return null;
+
+    return new Promise((resolve) => {
+      execFile(
+        resolved.command,
+        [...resolved.args, "--app-context", String(pid)],
+        { timeout: timeoutMs },
+        (_error, stdout) => {
+          const context = {};
+          for (const line of (stdout || "").split("\n")) {
+            const match = line.match(/^([A-Z_]+?)(_B64)?:(.*)$/);
+            const field = match && APP_CONTEXT_FIELDS[match[1]];
+            if (!field) continue;
+            const value = match[2] ? this._decodeBase64Payload(match[3]) : match[3];
+            if (value) context[field] = value;
+          }
+          resolve(Object.keys(context).length ? context : null);
+        }
+      );
+    });
   }
 
   /**

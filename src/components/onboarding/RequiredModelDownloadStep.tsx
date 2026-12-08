@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Check } from "lucide-react";
+import { useRegistryVersion } from "../../hooks/useRegistryVersion";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { AlertCircle, Check } from "../icons";
 import { useTranslation } from "react-i18next";
 import { Button } from "../ui/button";
 import { ProviderIcon } from "../ui/ProviderIcon";
 import { useModelDownload } from "../../hooks/useModelDownload";
+import { usePolicySnapshot } from "../../hooks/usePolicy";
+import { isPolicySettled } from "../../stores/policyRules";
+import { getASRModelOrganization } from "../../helpers/localASROrganization";
 import { getParakeetModels, getWhisperModels } from "../../models/ModelRegistry";
 import { SETUP_CARD_CLASS } from "./ProviderSetupStep";
+import { spaceSizeUnit } from "../../utils/formatBytes";
 
 type ModelFamily = "whisper" | "parakeet";
 
@@ -16,6 +21,8 @@ interface RequiredModelDownloadStepProps {
   loading: boolean;
   refresh: () => Promise<void>;
   onProceed: () => void;
+  /** Models the organization refused, which the container stops waiting for. */
+  onRefusedChange?: (modelIds: string[]) => void;
 }
 
 /**
@@ -32,16 +39,31 @@ export function RequiredModelDownloadStep({
   loading,
   refresh,
   onProceed,
+  onRefusedChange,
 }: RequiredModelDownloadStepProps) {
+  useRegistryVersion();
   const { t } = useTranslation();
+  const policy = usePolicySnapshot();
   const whisperCatalog = getWhisperModels();
   const parakeetCatalog = getParakeetModels();
 
   const whisperDownload = useModelDownload({ modelType: "whisper", onDownloadComplete: refresh });
   const parakeetDownload = useModelDownload({ modelType: "parakeet", onDownloadComplete: refresh });
 
-  const [failedModels, setFailedModels] = useState<Record<string, string>>({});
-  const lastStartedRef = useRef<{ family: ModelFamily; id: string } | null>(null);
+  const failedModels = useMemo(
+    (): Record<string, string> => ({
+      ...whisperDownload.downloadErrors,
+      ...parakeetDownload.downloadErrors,
+    }),
+    [whisperDownload.downloadErrors, parakeetDownload.downloadErrors]
+  );
+  const failureCodes: Record<string, string | undefined> = {
+    ...whisperDownload.downloadErrorCodes,
+    ...parakeetDownload.downloadErrorCodes,
+  };
+  const isRefused = (modelId: string): boolean =>
+    whisperDownload.isPolicyBlockedModel(modelId) || parakeetDownload.isPolicyBlockedModel(modelId);
+  const refusedKey = required.filter(isRefused).join("\n");
   const startedAnyRef = useRef(false);
   const autoAdvancedRef = useRef(false);
 
@@ -52,30 +74,10 @@ export function RequiredModelDownloadStep({
   const missingSet = useMemo(() => new Set(missing), [missing]);
   const anyDownloadActive = whisperDownload.isDownloading || parakeetDownload.isDownloading;
 
-  // useModelDownload clears its downloading state on error, so the failing
-  // model id has to be remembered here to pin the error to its row.
-  useEffect(() => {
-    const last = lastStartedRef.current;
-    if (!last) return;
-    const error =
-      last.family === "whisper" ? whisperDownload.downloadError : parakeetDownload.downloadError;
-    if (!error) return;
-    setFailedModels((current) =>
-      current[last.id] === error ? current : { ...current, [last.id]: error }
-    );
-  }, [whisperDownload.downloadError, parakeetDownload.downloadError]);
-
   const startDownload = useCallback(
-    (modelId: string) => {
+    (modelId: string): void => {
       startedAnyRef.current = true;
-      setFailedModels((current) => {
-        if (!(modelId in current)) return current;
-        const next = { ...current };
-        delete next[modelId];
-        return next;
-      });
       const family = familyOf(modelId);
-      lastStartedRef.current = { family, id: modelId };
       const download = family === "parakeet" ? parakeetDownload : whisperDownload;
       void download.downloadModel(modelId);
     },
@@ -90,19 +92,34 @@ export function RequiredModelDownloadStep({
     if (next) startDownload(next);
   }, [loading, anyDownloadActive, missing, failedModels, startDownload]);
 
-  // The route raced a completed download (or the requirement was lifted) and
-  // everything is already on disk: continue instead of showing a stale
-  // blocking screen. Only before any download ran here — after one, the user
-  // sees the completed checklist and continues themselves.
   useEffect(() => {
-    if (autoAdvancedRef.current || startedAnyRef.current) return;
+    onRefusedChange?.(refusedKey ? refusedKey.split("\n") : []);
+  }, [onRefusedChange, refusedKey]);
+
+  // The route raced a completed download and everything is already on disk:
+  // continue instead of showing a stale blocking screen. Only before any
+  // download ran here — after one, the user sees the completed checklist and
+  // continues themselves, unless the requirement was lifted and the list is
+  // empty. A token rotation empties it too while its policy loads, so that has
+  // to settle first.
+  const requirementLifted = required.length === 0 && isPolicySettled(policy) && !anyDownloadActive;
+  useEffect(() => {
+    if (autoAdvancedRef.current || (startedAnyRef.current && !requirementLifted)) return;
     if (!loading && missing.length === 0) {
       autoAdvancedRef.current = true;
       onProceed();
     }
-  }, [loading, missing, onProceed]);
+  }, [loading, missing, onProceed, requirementLifted]);
 
-  const hasFailures = Object.keys(failedModels).length > 0;
+  // "Choose an approved model" would be wrong here: this list offers no choice.
+  const failureText = (modelId: string): string =>
+    failureCodes[modelId] === "POLICY_MODEL_BLOCKED"
+      ? t("models.policy.notApproved")
+      : failedModels[modelId];
+  const hasFailures = required.some((modelId): boolean => !!failedModels[modelId]);
+  const policyFailure = required.find(
+    (modelId) => failureCodes[modelId]?.startsWith("POLICY_") || isRefused(modelId)
+  );
 
   return (
     <section className={`mt-5 ${SETUP_CARD_CLASS}`}>
@@ -123,27 +140,32 @@ export function RequiredModelDownloadStep({
             >
               <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-[var(--onboarding-control-border)] bg-[var(--onboarding-surface)]">
                 <ProviderIcon
-                  provider={family === "parakeet" ? "nvidia" : "openai"}
+                  provider={family === "parakeet" ? getASRModelOrganization(modelId) : "openai"}
                   className="size-5"
                 />
               </span>
-              <div className="min-w-0 flex-1 text-left">
-                <span className="block truncate text-sm font-medium text-[var(--onboarding-text-primary)]">
+              <div className="min-w-0 flex-1 text-start">
+                <span
+                  dir="ltr"
+                  className="block truncate text-sm font-medium text-[var(--onboarding-text-primary)]"
+                >
                   {info?.name ?? modelId}
                 </span>
                 {failure ? (
-                  <span className="mt-0.5 block truncate text-xs text-destructive">{failure}</span>
+                  <span className="mt-0.5 block truncate text-xs text-destructive">
+                    {failureText(modelId)}
+                  </span>
                 ) : (
                   <span className="mt-0.5 block truncate text-xs text-[var(--onboarding-text-secondary)]">
-                    {info?.size?.replace(/(?<=\d)(?=[A-Za-z])/, " ") ?? ""}
+                    {info?.size ? spaceSizeUnit(info.size) : ""}
                   </span>
                 )}
               </div>
 
               {isDownloading ? (
-                <span className="relative -mr-2 flex shrink-0 items-center gap-2 overflow-hidden rounded-[38px] border border-[var(--onboarding-control-border)] bg-[var(--onboarding-surface)] px-3 py-1.5 text-sm font-medium leading-[1.4] text-[var(--onboarding-text-secondary)]">
+                <span className="relative -me-2 flex shrink-0 items-center gap-2 overflow-hidden rounded-[38px] border border-[var(--onboarding-control-border)] bg-[var(--onboarding-surface)] px-3 py-1.5 text-sm font-medium leading-[1.4] text-[var(--onboarding-text-secondary)]">
                   <span
-                    className="absolute inset-y-0 left-0 bg-[var(--onboarding-surface-tertiary)] transition-[width] duration-300 ease-out"
+                    className="absolute inset-y-0 start-0 bg-[var(--onboarding-surface-tertiary)] transition-[width] duration-300 ease-out"
                     style={{ width: `${percentage}%` }}
                     aria-hidden="true"
                   />
@@ -151,24 +173,26 @@ export function RequiredModelDownloadStep({
                   <span className="relative whitespace-nowrap">
                     {download.isInstalling
                       ? t("onboarding.rehaul.local.installing")
-                      : t("onboarding.rehaul.local.downloadingShort")}
+                      : download.isVerifying
+                        ? t("onboarding.rehaul.local.verifying")
+                        : t("onboarding.rehaul.local.downloadingShort")}
                   </span>
                 </span>
-              ) : failure ? (
+              ) : failure && isRefused(modelId) ? null : failure ? (
                 <Button
                   type="button"
                   onClick={() => startDownload(modelId)}
-                  className="-mr-2 h-7 gap-1.5 rounded-full border-0! bg-[var(--onboarding-accent)] px-2.5 text-xs font-normal text-[var(--onboarding-accent-foreground)] shadow-none! hover:bg-[var(--onboarding-accent-hover)] hover:shadow-none!"
+                  className="-me-2 h-7 gap-1.5 px-2.5 text-xs"
                 >
                   {t("common.retry")}
                 </Button>
               ) : installed ? (
-                <span className="-mr-2 flex h-7 shrink-0 items-center gap-1 rounded-full bg-[var(--onboarding-accent)] px-3 text-xs text-[var(--onboarding-accent-foreground)]">
+                <span className="-me-2 flex h-7 shrink-0 items-center gap-1 rounded-full bg-[var(--onboarding-accent)] px-3 text-xs text-[var(--onboarding-accent-foreground)]">
                   <Check className="size-3.5" />
                   {t("onboarding.requiredModels.installed")}
                 </span>
               ) : (
-                <span className="-mr-2 shrink-0 text-xs text-[var(--onboarding-text-secondary)]">
+                <span className="-me-2 shrink-0 text-xs text-[var(--onboarding-text-secondary)]">
                   {t("onboarding.requiredModels.queued")}
                 </span>
               )}
@@ -189,7 +213,11 @@ export function RequiredModelDownloadStep({
             {t("onboarding.requiredModels.failed.title")}
           </h2>
           <p className="mt-1.5 text-xs leading-5 text-[var(--onboarding-text-secondary)]">
-            {t("onboarding.requiredModels.failed.description")}
+            {!policyFailure
+              ? t("onboarding.requiredModels.failed.description")
+              : failureCodes[policyFailure] === "POLICY_MODEL_BLOCKED"
+                ? t("onboarding.requiredModels.failed.notApproved")
+                : failedModels[policyFailure]}
           </p>
         </div>
       )}

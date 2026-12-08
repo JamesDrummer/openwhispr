@@ -11,6 +11,9 @@ const path = require("path");
 const debugLogger = require("./debugLogger");
 
 const BINDING_VERSION = 1;
+// Preserve the current verdict when storage fails. Null means guest,
+// undefined means the file is up to date.
+let pendingWrite;
 
 const bindingFile = () => path.join(app.getPath("userData"), "account-scope-binding.json");
 
@@ -45,7 +48,26 @@ function resolveBootAccountScope({ token, binding }) {
   return binding.accountId;
 }
 
+// The scope a window without a resolvable session hydrates from (the dictation
+// window has no cross-origin fetch, so its session never resolves): the same
+// validated binding boot restores, paired with the credential generation the
+// policy and managed-config handlers gate on.
+function resolveActiveAccountScope({ token, generation, binding }) {
+  const accountId = resolveBootAccountScope({ token, binding });
+  return accountId ? { accountId, authGeneration: generation } : null;
+}
+
+function matchesActiveAccountScope(expected, current) {
+  return Boolean(
+    expected &&
+    current &&
+    expected.accountId === current.accountId &&
+    expected.authGeneration === current.authGeneration
+  );
+}
+
 function read() {
+  if (pendingWrite !== undefined) return pendingWrite;
   try {
     const parsed = JSON.parse(fs.readFileSync(bindingFile(), "utf8"));
     return parsed && typeof parsed === "object" ? parsed : null;
@@ -58,23 +80,43 @@ function read() {
 }
 
 function persist(accountId, token) {
+  pendingWrite = { version: BINDING_VERSION, accountId, tokenHash: hashToken(token) };
+  retryPendingWrite();
+}
+
+function retryPendingWrite() {
+  if (pendingWrite === undefined) return;
+  if (pendingWrite === null) {
+    try {
+      fs.rmSync(bindingFile(), { force: true });
+      pendingWrite = undefined;
+      return;
+    } catch (err) {
+      // If the file can still be overwritten, null prevents a stale boot restore.
+      debugLogger.error("accountScopeBinding.clear failed", { error: err?.message });
+    }
+  }
   try {
-    fs.writeFileSync(
-      bindingFile(),
-      JSON.stringify({ version: BINDING_VERSION, accountId, tokenHash: hashToken(token) }),
-      { mode: 0o600 }
-    );
+    fs.writeFileSync(bindingFile(), JSON.stringify(pendingWrite), { mode: 0o600 });
+    pendingWrite = undefined;
   } catch (err) {
     debugLogger.error("accountScopeBinding.persist failed", { error: err?.message });
   }
 }
 
 function clear() {
-  try {
-    fs.rmSync(bindingFile(), { force: true });
-  } catch (err) {
-    debugLogger.error("accountScopeBinding.clear failed", { error: err?.message });
-  }
+  pendingWrite = null;
+  retryPendingWrite();
 }
 
-module.exports = { clear, evaluateScopeRequest, hashToken, persist, read, resolveBootAccountScope };
+module.exports = {
+  clear,
+  evaluateScopeRequest,
+  hashToken,
+  matchesActiveAccountScope,
+  persist,
+  read,
+  retryPendingWrite,
+  resolveActiveAccountScope,
+  resolveBootAccountScope,
+};

@@ -5,8 +5,7 @@ export type ListeningEntrancePhase = "idle" | "thinking" | "expanding" | "settle
 
 /**
  * Drives the recording pill's entrance choreography (thinking → expanding →
- * settled → waveform). The main pill and the Agent companion pill share this
- * single timeline so their entrances can never drift apart.
+ * settled → waveform).
  */
 export function useListeningEntrancePhase(isRecording: boolean): ListeningEntrancePhase {
   const [phase, setPhase] = useState<ListeningEntrancePhase>("idle");

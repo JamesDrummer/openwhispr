@@ -5,12 +5,24 @@ OpenWhispr releases.
 
 ## Behaviour
 
+- On macOS, Control–Option–R re-transcribes the latest stored dictation using
+  the current History retry settings, including cleanup and translation. The
+  control panel stays hidden; the finished text is copied for Command–V.
+  Notifications report progress and errors. Repeated presses while busy are
+  ignored. This shortcut also recovers the latest discarded dictation; if its
+  audio has expired it reports failure rather than retrying an older recording.
+
 - The shared local reasoning server remains loaded for 60 minutes after its
   last use.
-- Once microphone capture has started, ordinary dictation begins a best-effort
-  warm-up of the selected local cleanup model.
-- Warm-up never delays recording, never replaces a different loaded model, and
-  does not rewrite settings.
+- Upstream now starts audio acquisition early and can pre-warm the local
+  cleanup prompt during recording. The custom build retains its opt-in Always
+  Ready microphone, and excludes translation and assistant recordings from
+  speculative cleanup warm-up. Warm-up never delays recording or replaces a
+  different loaded model.
+- The local English Whisper path closes the vocabulary hint as a sentence to
+  reduce prompt continuation, while retaining upstream's echo detection and
+  retry. Local cleanup retains its deterministic settings and raw-transcript
+  fallback for persistently truncated output.
 - Different local-model startup requests are serialised so inference cannot be
   sent to the wrong model.
 

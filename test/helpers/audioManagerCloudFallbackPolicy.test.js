@@ -4,10 +4,11 @@ const { loadAudioManager: loadAudioManagerHarness } = require("./harness/audioMa
 
 // The shared harness supplies the renderer-graph stubs; this wrapper adds the
 // no-op instance surface every manager in this suite needs.
-async function loadAudioManager(t, { cachePrefix, settingsKey }) {
+async function loadAudioManager(t, { cachePrefix, settingsKey, mockModules = {} }) {
   const { window, vite, setSettings, createManager } = await loadAudioManagerHarness(t, {
     cachePrefix,
     settingsKey,
+    mockModules,
   });
   return {
     window,
@@ -53,6 +54,27 @@ const okJson = (body) => async () => ({
 const rejectFetch = (message) => () => {
   throw new Error(message);
 };
+
+test("hosted Whisper dictation sends only a supported effective source language", async (t) => {
+  const { setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-hosted-whisper-language-",
+    settingsKey: "__hostedWhisperLanguageSettings",
+  });
+  setSettings({ cloudTranscriptionProvider: "groq", preferredLanguage: "hi" });
+  const sent = [];
+  captureFetch(t, (_endpoint, init) => {
+    sent.push(init.body.get("language"));
+    return okJson({ text: "dictated" })();
+  });
+  for (const language of ["brx", "auto", "ta-IN", "haw"]) {
+    const manager = createManager({
+      getTranscriptionModel: () => "whisper-large-v3",
+      getEffectiveSttLanguage: () => language,
+    });
+    await manager.processWithOpenAIAPI(new Blob(["audio"], { type: "audio/webm" }));
+  }
+  assert.deepEqual(sent, [null, null, "ta", "haw"]);
+});
 
 function buildManagedPolicy(allowedTranscriptionModes) {
   return {
@@ -142,9 +164,33 @@ test("cloud->local fallback under org policy", async (t) => {
     assert.equal(result.source, "local-fallback");
     assert.equal(localWhisperCalls, 1);
   });
+
+  await t.test("a failed fallback keeps the cloud failure's classified fields", async () => {
+    setManagedPolicy(["providers", "local"]);
+    captureFetch(t, () => {
+      throw new TypeError("Failed to fetch");
+    });
+    window.electronAPI.transcribeLocalWhisper = async () => ({
+      success: false,
+      error: "model missing",
+    });
+
+    // A real Blob: the direct fetch builds FormData, which rejects the stub above.
+    const recording = new Blob(["recording"], { type: "audio/webm" });
+    await assert.rejects(createManager().processWithOpenAIAPI(recording, {}), (error) => {
+      assert.equal(error.code, "PROVIDER_NO_RESPONSE");
+      assert.equal(error.messageKey, "providerErrors.noResponse");
+      // Without params the toast would render the literal "{{provider}}".
+      assert.deepEqual(error.messageParams, { provider: "OpenAI" });
+      assert.equal(error.surface, "transcription");
+      assert.equal(error.technicalDetails?.provider, "OpenAI");
+      assert.match(error.message, /Local fallback also failed/);
+      return true;
+    });
+  });
 });
 
-test("local Whisper keeps custom dictionary out of decoder context", async (t) => {
+test("local Whisper passes the dictionary into the hardened echo-recovery path", async (t) => {
   const { window, setSettings, createManager } = await loadAudioManager(t, {
     cachePrefix: "openwhispr-local-dictionary-prompt-test-",
     settingsKey: "__localDictionaryPromptSettings",
@@ -170,7 +216,10 @@ test("local Whisper keeps custom dictionary out of decoder context", async (t) =
 
   assert.equal(result.success, true);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], { model: "medium" });
+  assert.deepEqual(calls[0], {
+    model: "medium",
+    initialPrompt: "OpenWhispr, n8n, BHDA",
+  });
 });
 
 test("managed custom transcription never falls through to OpenAI", async (t) => {
@@ -488,16 +537,36 @@ test("proxied providers dispatch through the registry", async (t) => {
     assert.equal(fetched.length, 0);
   });
 
-  await t.test("structured proxy errors are rebuilt with code and messageKey", async () => {
+  await t.test("a language only Sarvam transcribes is not sent to another provider", async () => {
+    const odia = createManager({
+      getTranscriptionModel: () => "voxtral-mini-latest",
+      getAPIKey: async () => "key",
+      getEffectiveSttLanguage: () => "or",
+    });
+    setSettings(settingsFor("mistral"));
+    await odia.processWithOpenAIAPI(audioBlob);
+    assert.equal(payloads.mistral.language, undefined);
+  });
+
+  await t.test("structured proxy errors are rebuilt with every classified field", async () => {
     setSettings(settingsFor("mistral"));
     window.electronAPI.proxyMistralTranscription = async () => ({
-      error: "Mistral API Error: 401 unauthorized",
-      code: "INVALID_KEY",
-      messageKey: "some.key",
+      error: "Mistral rejected your API key.",
+      code: "PROVIDER_AUTH_FAILED",
+      messageKey: "providerErrors.authFailed",
+      messageParams: { provider: "Mistral" },
+      settingsTarget: "speechToText",
+      technicalDetails: { provider: "Mistral", status: 401 },
+      status: 401,
+      surface: "transcription",
     });
     await assert.rejects(manager.processWithOpenAIAPI(audioBlob), (error) => {
-      assert.equal(error.code, "INVALID_KEY");
-      assert.equal(error.messageKey, "some.key");
+      assert.equal(error.code, "PROVIDER_AUTH_FAILED");
+      assert.equal(error.messageKey, "providerErrors.authFailed");
+      assert.deepEqual(error.messageParams, { provider: "Mistral" });
+      assert.equal(error.settingsTarget, "speechToText");
+      assert.equal(error.status, 401);
+      assert.deepEqual(error.technicalDetails, { provider: "Mistral", status: 401 });
       return true;
     });
   });
@@ -526,6 +595,71 @@ test("proxied providers dispatch through the registry", async (t) => {
       );
     }
     assert.equal(fetched.length, 0);
+  });
+});
+
+test("proxied providers only run the dictionary-echo check when they sent bias", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-proxy-echo-gate-test-",
+    settingsKey: "__proxyEchoGateSettings",
+  });
+  captureFetch(t, rejectFetch("proxied providers must not fetch from the renderer"));
+
+  // [provider, preload channel, whether buildPayload carries dictionary bias]
+  const proxied = [
+    ["tinfoil", "proxyTinfoilTranscription", true],
+    ["mistral", "proxyMistralTranscription", true],
+    ["gemini", "proxyGeminiTranscription", true],
+    ["xai", "proxyXaiTranscription", true],
+    ["corti", "proxyCortiTranscription", false],
+  ];
+  for (const [, channel] of proxied) {
+    window.electronAPI[channel] = async () => ({ text: "Ozempic" });
+  }
+
+  const audioBlob = new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" });
+  const settingsFor = (provider) => ({
+    allowLocalFallback: false,
+    cloudTranscriptionProvider: provider,
+    transcriptionMode: "providers",
+    useLocalWhisper: false,
+  });
+  // The matcher's verdict is not under test; forcing it leaves only the gate
+  // (#1759) to decide whether the transcript is discarded.
+  const managerWith = (dictionary) =>
+    createManager({
+      getTranscriptionModel: () => "voxtral-mini-latest",
+      getWhisperPrompt: () => dictionary.join(", ") || null,
+      getKeyterms: () => dictionary,
+      isDictionaryEcho: () => true,
+    });
+
+  await t.test("providers that received the dictionary still discard an echo", async () => {
+    const manager = managerWith(["Ozempic"]);
+    for (const [provider, , sendsBias] of proxied) {
+      if (!sendsBias) continue;
+      setSettings(settingsFor(provider));
+      await assert.rejects(
+        manager.processWithOpenAIAPI(audioBlob),
+        (error) => error.code === "DICTIONARY_ECHO",
+        provider
+      );
+    }
+  });
+
+  await t.test("a provider that never received the dictionary keeps the transcript", async () => {
+    setSettings(settingsFor("corti"));
+    const result = await managerWith(["Ozempic"]).processWithOpenAIAPI(audioBlob);
+    assert.equal(result.rawText, "Ozempic");
+  });
+
+  await t.test("an empty dictionary sends no bias, so no provider can discard", async () => {
+    const manager = managerWith([]);
+    for (const [provider] of proxied) {
+      setSettings(settingsFor(provider));
+      const result = await manager.processWithOpenAIAPI(audioBlob);
+      assert.equal(result.rawText, "Ozempic", provider);
+    }
   });
 });
 
@@ -559,4 +693,478 @@ test("config-error code survives a failed local fallback", async (t) => {
       return true;
     }
   );
+});
+
+test("local policy refusals preserve their code and never trigger a cloud fallback", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-local-policy-fallback-test-",
+    settingsKey: "__localPolicyFallbackSettings",
+  });
+  setSettings({
+    useLocalWhisper: true,
+    allowOpenAIFallback: true,
+    cloudTranscriptionProvider: "openai",
+  });
+  let cloudCalls = 0;
+  const manager = createManager({
+    processWithOpenAIAPI: async () => {
+      cloudCalls++;
+      return { success: true, text: "cloud" };
+    },
+  });
+  const audio = new Blob([new Uint8Array([1, 2, 3])]);
+  for (const code of [
+    "POLICY_MODEL_BLOCKED",
+    "POLICY_LOCAL_MODE_BLOCKED",
+    "POLICY_UNRESOLVABLE",
+    "POLICY_APP_VERSION_BLOCKED",
+  ]) {
+    for (const [channel, method] of [
+      ["transcribeLocalWhisper", "processWithLocalWhisper"],
+      ["transcribeLocalParakeet", "processWithLocalParakeet"],
+    ]) {
+      window.electronAPI[channel] = async () => ({ success: false, error: "Access revoked", code });
+      await assert.rejects(manager[method](audio), { code });
+    }
+  }
+  assert.equal(cloudCalls, 0);
+});
+
+test("an ordinary local failure uses the approved BYOK route despite the saved local mode", async (t) => {
+  const { window, vite, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-local-byok-fallback-test-",
+    settingsKey: "__localByokFallbackSettings",
+  });
+  const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  usePolicyStore.setState({
+    status: "managed",
+    appVersion: "1.11.1",
+    policy: buildManagedPolicy(["local", "providers"]),
+  });
+  setSettings({
+    useLocalWhisper: true,
+    transcriptionMode: "local",
+    whisperModel: "base",
+    allowOpenAIFallback: true,
+    cloudTranscriptionProvider: "openai",
+  });
+  window.electronAPI.transcribeLocalWhisper = async () => ({
+    success: false,
+    error: "engine unavailable",
+  });
+  const fetched = captureFetch(t, okJson({ text: "BYOK recovery" }));
+  const result = await createManager().processWithLocalWhisper(
+    new Blob(["audio"], { type: "audio/webm" }),
+    "base"
+  );
+  assert.equal(result.text, "BYOK recovery");
+  assert.equal(fetched.length, 1);
+});
+
+test("final dictation refuses a policy-cleared Parakeet selection before inference or fallback", async (t) => {
+  const { vite, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-final-blocked-parakeet-test-",
+    settingsKey: "__blockedParakeetSettings",
+  });
+  let nativeCalls = 0;
+  let cloudCalls = 0;
+  let reported;
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "nvidia",
+    parakeetModel: "parakeet-tdt-0.6b-v2",
+    policyBlockedLocalScopes: [],
+  });
+  // A policy refresh during capture derives an inert final selection even with preview disabled.
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "nvidia",
+    parakeetModel: "",
+    policyBlockedLocalScopes: ["dictation"],
+    allowOpenAIFallback: true,
+  });
+  const manager = createManager({
+    _startProcessingPipeline: () => ({}),
+    _shouldAbandonProcessingPipeline: () => false,
+    _settleProcessingPipeline: () => true,
+    _completeActivationCapture: async () => {},
+    _takePendingResultExtras: () => ({}),
+    onError: (error) => {
+      reported = error;
+    },
+    processWithLocalParakeet: async () => {
+      nativeCalls++;
+      return { success: true, text: "default" };
+    },
+    processWithOpenAIAPI: async () => {
+      cloudCalls++;
+      return { success: true, text: "cloud" };
+    },
+  });
+  await manager.processAudio(new Blob(["audio"]));
+  assert.equal(nativeCalls, 0);
+  assert.equal(cloudCalls, 0);
+  assert.equal(reported.code, "POLICY_MODEL_BLOCKED");
+  const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  usePolicyStore.setState({
+    status: "managed",
+    managed: true,
+    appVersion: "1.8.1",
+    policy: buildManagedPolicy(["local"]),
+  });
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "nvidia",
+    parakeetModel: undefined,
+    policyBlockedLocalScopes: [],
+  });
+  await manager.processAudio(new Blob(["audio"]));
+  assert.equal(
+    nativeCalls,
+    0,
+    "a missing final model must not activate the manager's default model under a managed policy"
+  );
+  assert.equal(reported.code, "POLICY_MODEL_BLOCKED");
+  assert.equal(reported.settingsTarget, "speechToText");
+});
+
+test("guests and unmanaged users keep the engine defaults and ordinary errors for a blank or unknown model", async (t) => {
+  const { vite, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-final-unmanaged-default-test-",
+    settingsKey: "__unmanagedDefaultSettings",
+  });
+  const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  for (const status of ["idle", "unmanaged"]) {
+    usePolicyStore.setState({ status, managed: false, policy: null });
+    const models = [];
+    let reported = null;
+    const manager = createManager({
+      isProcessing: true,
+      _startProcessingPipeline: () => ({}),
+      _shouldAbandonProcessingPipeline: () => false,
+      _settleProcessingPipeline: () => true,
+      _completeActivationCapture: async () => {},
+      _takePendingResultExtras: () => ({}),
+      onError: (error) => {
+        reported = error;
+      },
+      processWithLocalParakeet: async (_blob, model) => {
+        models.push(["parakeet", model]);
+        return { success: true, text: "parakeet" };
+      },
+      processWithLocalWhisper: async (_blob, model) => {
+        models.push(["whisper", model]);
+        return { success: true, text: "whisper" };
+      },
+    });
+    for (const settings of [
+      { localTranscriptionProvider: "nvidia", parakeetModel: "" },
+      { localTranscriptionProvider: "nvidia", parakeetModel: "not-a-model" },
+      { localTranscriptionProvider: "whisper", whisperModel: "" },
+      { localTranscriptionProvider: "whisper", whisperModel: "not-a-model" },
+    ]) {
+      setSettings({ useLocalWhisper: true, ...settings });
+      await manager.processAudio(new Blob(["audio"]));
+    }
+    assert.equal(reported, null, status);
+    assert.deepEqual(
+      models,
+      [
+        ["parakeet", "parakeet-tdt-0.6b-v3"],
+        ["parakeet", "not-a-model"],
+        ["whisper", ""],
+        ["whisper", "not-a-model"],
+      ],
+      status
+    );
+  }
+});
+
+test("final dictation leaves a policy still loading to main, and an unresolved one refuses in its own words", async (t) => {
+  const en = require("../../src/locales/en/translation.json");
+  const { vite, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-final-policy-loading-test-",
+    settingsKey: "__policyLoadingSettings",
+  });
+  const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "whisper",
+    whisperModel: "base",
+  });
+  let nativeCalls = 0;
+  let reported = null;
+  const manager = createManager({
+    isProcessing: true,
+    _startProcessingPipeline: () => ({}),
+    _shouldAbandonProcessingPipeline: () => false,
+    _settleProcessingPipeline: () => true,
+    _completeActivationCapture: async () => {},
+    _takePendingResultExtras: () => ({}),
+    onError: (error) => {
+      reported = error;
+    },
+    processWithLocalWhisper: async () => {
+      nativeCalls++;
+      return { success: true, text: "whisper" };
+    },
+  });
+
+  usePolicyStore.setState({ status: "loading", managed: false, policy: null });
+  await manager.processAudio(new Blob(["audio"]));
+  assert.equal(nativeCalls, 1);
+  assert.equal(reported, null);
+
+  usePolicyStore.setState({ status: "error", managed: false, policy: null });
+  await manager.processAudio(new Blob(["audio"]));
+  assert.equal(nativeCalls, 1);
+  assert.equal(reported.code, "POLICY_UNRESOLVABLE");
+  assert.equal(reported.description, en.models.policy.unresolved);
+});
+
+test("managed enterprise dictation outranks a blocked saved personal local selection", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-managed-before-local-guard-test-",
+    settingsKey: "__managedBeforeLocalSettings",
+    mockModules: {
+      "/services/managedTranscription.ts": `
+        export const getManagedTranscriptionResolution = () => globalThis.__managedBeforeLocalResolution;
+        export const isManagedTranscriptionActive = () => true;
+      `,
+    },
+  });
+  t.after(() => {
+    delete globalThis.__managedBeforeLocalResolution;
+  });
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "nvidia",
+    parakeetModel: "",
+    policyBlockedLocalScopes: ["dictation"],
+    allowLocalFallback: true,
+    allowOpenAIFallback: true,
+  });
+  let managedCalls = 0;
+  let nativeCalls = 0;
+  let reported;
+  let completed;
+  window.electronAPI.managedTranscribe = async (payload) => {
+    managedCalls++;
+    assert.equal(payload.managed.provider, "azure");
+    return { text: "managed enterprise transcript" };
+  };
+  const manager = createManager({
+    isProcessing: true,
+    _startProcessingPipeline: () => ({}),
+    _shouldAbandonProcessingPipeline: () => false,
+    _settleProcessingPipeline: () => true,
+    _completeActivationCapture: async () => {},
+    _takePendingResultExtras: () => ({}),
+    getCustomDictionaryPromptTiers: () => [],
+    onError: (error) => {
+      reported = error;
+    },
+    onTranscriptionComplete: (result) => {
+      completed = result;
+    },
+    processWithLocalParakeet: async () => {
+      nativeCalls++;
+      throw new Error("unexpected local dispatch");
+    },
+    processWithLocalWhisper: async () => {
+      nativeCalls++;
+      throw new Error("unexpected local fallback");
+    },
+  });
+  globalThis.__managedBeforeLocalResolution = {
+    kind: "managed",
+    provider: "azure",
+    deployment: "enterprise-stt",
+    context: { accountId: "account", workspaceId: "workspace", authGeneration: 1 },
+  };
+  await manager.processAudio(new Blob(["audio"], { type: "audio/webm" }));
+  assert.equal(managedCalls, 1);
+  assert.equal(nativeCalls, 0);
+  assert.equal(reported, undefined);
+  assert.equal(completed.text, "managed enterprise transcript");
+
+  globalThis.__managedBeforeLocalResolution = {
+    kind: "error",
+    message: "Managed configuration changed",
+    code: "MANAGED_CONFIG_UNAVAILABLE",
+  };
+  await manager.processAudio(new Blob(["audio"], { type: "audio/webm" }));
+  assert.equal(reported.code, "MANAGED_CONFIG_UNAVAILABLE");
+  assert.equal(managedCalls, 1);
+  assert.equal(nativeCalls, 0);
+});
+
+test("a policy refusal from cloud setup is terminal even when local fallback is approved", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-cloud-terminal-policy-test-",
+    settingsKey: "__cloudTerminalPolicySettings",
+  });
+  setSettings({
+    useLocalWhisper: false,
+    allowLocalFallback: true,
+    fallbackWhisperModel: "base",
+    cloudTranscriptionProvider: "openai",
+  });
+  let nativeCalls = 0;
+  window.electronAPI.transcribeLocalWhisper = async () => {
+    nativeCalls++;
+    return { success: true, text: "must not fall back" };
+  };
+  const manager = createManager({
+    getAPIKey: async () => {
+      throw Object.assign(new Error("revoked"), { code: "POLICY_RESTRICTED" });
+    },
+  });
+  await assert.rejects(manager.processWithOpenAIAPI(new Blob(["audio"])), {
+    code: "POLICY_RESTRICTED",
+  });
+  assert.equal(nativeCalls, 0);
+});
+
+test("a local preview refusal never stops a dictation going to the enterprise route", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "openwhispr-managed-preview-refusal-test-",
+    settingsKey: "__managedPreviewRefusalSettings",
+    mockModules: {
+      "/services/managedTranscription.ts": `
+        export const getManagedTranscriptionResolution = () => ({
+          kind: "managed",
+          provider: "azure",
+          deployment: "enterprise-stt",
+          context: { accountId: "account", workspaceId: "workspace", authGeneration: 1 },
+        });
+        export const isManagedTranscriptionActive = () => true;
+      `,
+    },
+  });
+  setSettings({
+    useLocalWhisper: true,
+    localTranscriptionProvider: "whisper",
+    whisperModel: "",
+    policyBlockedLocalScopes: ["dictation"],
+  });
+  let reported;
+  let completed;
+  window.electronAPI.managedTranscribe = async () => ({ text: "enterprise transcript" });
+  const manager = createManager({
+    isProcessing: true,
+    _startProcessingPipeline: () => ({}),
+    _shouldAbandonProcessingPipeline: () => false,
+    _settleProcessingPipeline: () => true,
+    _completeActivationCapture: async () => {},
+    _takePendingResultExtras: () => ({}),
+    getCustomDictionaryPromptTiers: () => [],
+    onError: (error) => {
+      reported = error;
+    },
+    onTranscriptionComplete: (result) => {
+      completed = result;
+    },
+  });
+
+  await manager.processAudio(new Blob(["audio"], { type: "audio/webm" }), {
+    localPolicyRefusal: { success: false, code: "POLICY_MODEL_BLOCKED", error: "blocked" },
+  });
+
+  assert.equal(reported, undefined);
+  assert.equal(completed.text, "enterprise transcript");
+});
+
+test("Sarvam dictation uses the selected model and output mode", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "ow-sarvam-route-",
+    settingsKey: "__sarvamSettings",
+  });
+  for (const model of ["saaras:v4", "saaras:v3"]) {
+    setSettings({
+      useLocalWhisper: false,
+      allowLocalFallback: false,
+      cloudTranscriptionProvider: "sarvam",
+      cloudTranscriptionModel: model,
+      transcriptionMode: "providers",
+      sarvamMode: "translit",
+      customDictionary: ["New Delhi"],
+    });
+    window.electronAPI.proxySarvamTranscription = async (payload) => {
+      assert.equal(payload.model, model);
+      assert.equal(payload.sarvamMode, "translit");
+      assert.deepEqual(payload.keyterms, model === "saaras:v4" ? ["New Delhi"] : undefined);
+      return { text: "meeting है" };
+    };
+    const manager = createManager({
+      getTranscriptionModel: () => model,
+      getAPIKey: () => assert.fail("main owns the Sarvam key"),
+    });
+    const result = await manager.processWithOpenAIAPI(
+      new Blob([Uint8Array.of(1)], { type: "audio/webm" })
+    );
+    assert.equal(result.source, "sarvam");
+  }
+});
+
+test("cancelling before a Sarvam recording is read prevents the upload", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "ow-sarvam-cancel-",
+    settingsKey: "__sarvamCancel",
+  });
+  setSettings({
+    allowLocalFallback: false,
+    useLocalWhisper: false,
+    transcriptionMode: "providers",
+    cloudTranscriptionProvider: "sarvam",
+    cloudTranscriptionModel: "saaras:v4",
+  });
+  let uploaded = false;
+  window.electronAPI.proxySarvamTranscription = async () => {
+    uploaded = true;
+    return { text: "unexpected" };
+  };
+  const manager = createManager({ getTranscriptionModel: () => "saaras:v4" });
+  let cancelled = false;
+  await assert.rejects(
+    manager.processWithOpenAIAPI(
+      {
+        type: "audio/webm",
+        arrayBuffer: async () => {
+          cancelled = true;
+          return new ArrayBuffer(4);
+        },
+      },
+      {},
+      () => cancelled
+    )
+  );
+  assert.equal(uploaded, false);
+});
+
+test("account and credential changes during Sarvam batch fallback cannot start a local retry", async (t) => {
+  const { window, setSettings, createManager } = await loadAudioManager(t, {
+    cachePrefix: "ow-sarvam-owner-",
+    settingsKey: "__sarvamOwner",
+  });
+  setSettings({
+    allowLocalFallback: true,
+    useLocalWhisper: false,
+    transcriptionMode: "providers",
+    cloudTranscriptionProvider: "sarvam",
+    cloudTranscriptionModel: "saaras:v4",
+  });
+  window.electronAPI.transcribeLocalWhisper = () =>
+    assert.fail("retired recording reached local inference");
+  const manager = createManager({ getTranscriptionModel: () => "saaras:v4" });
+  for (const code of ["AUTH_CONTEXT_CHANGED", "PROVIDER_CREDENTIAL_CHANGED"]) {
+    window.electronAPI.proxySarvamTranscription = async (payload) => {
+      assert.equal(payload.sarvamCaptureId, "original");
+      return { error: "Recording owner changed", code };
+    };
+    await assert.rejects(
+      manager.processWithOpenAIAPI(new Blob(["test"]), { sarvamCaptureId: "original" }),
+      { code }
+    );
+  }
 });
