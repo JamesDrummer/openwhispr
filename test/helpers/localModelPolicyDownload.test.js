@@ -186,6 +186,8 @@ function parakeetEngine() {
   manager.getModelsDir = () => modelsDirectory;
   manager.serverManager.getModelsDir = () => modelsDirectory;
   manager.serverManager.isAvailable = () => false;
+  // This fixture serves a local ONNX archive, not the optional macOS CoreML bundle.
+  manager.serverManager.coreMlServer.isAvailable = () => false;
   pointCatalogAt(
     "parakeetModels",
     PARAKEET_MODEL,
