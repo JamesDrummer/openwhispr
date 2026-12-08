@@ -20,7 +20,14 @@ test("local dictation cleanup uses a model's prompt profile and leaves other mod
   let calls = [];
   window.electronAPI.processLocalReasoning = async (userContent, model, _agent, config) => {
     calls.push({ userContent, model, config });
-    return { success: true, text: `cleaned ${calls.length}` };
+    const transcript = userContent.replace(`${S1_CONTROL}\n`, "");
+    // A long cleanup must keep the transcript content. Tiny placeholder output
+    // is deliberately treated as truncation in the custom build.
+    const text =
+      transcript.length > 80
+        ? transcript.replaceAll("Sentence number", "Sentence")
+        : `cleaned ${calls.length}`;
+    return { success: true, text };
   };
   const cleanup = (text, model, config = {}) => {
     calls = [];
@@ -48,11 +55,32 @@ test("local dictation cleanup uses a model's prompt profile and leaves other mod
   await t.test("a long S1-mini dictation is cleaned in parts and re-joined in order", async () => {
     const sentence = (i) => `Sentence number ${i} has exactly seven words.`;
     const long = Array.from({ length: 200 }, (_, i) => sentence(i)).join(" ");
-    assert.equal(await cleanup(long, "s1-mini-q4_k_m"), "cleaned 1 cleaned 2 cleaned 3");
+    assert.equal(
+      await cleanup(long, "s1-mini-q4_k_m"),
+      long.replaceAll("Sentence number", "Sentence")
+    );
     assert.equal(calls.length, 3);
     const sent = calls.map((call) => call.userContent.replace(`${S1_CONTROL}\n`, ""));
     assert.equal(sent.join(" "), long);
     for (const part of sent) assert.ok(part.split(" ").length <= 600);
+  });
+
+  await t.test("repeated truncation retries once, then preserves the raw transcript", async () => {
+    const original = window.electronAPI.processLocalReasoning;
+    const text = "This is a longer dictation that should keep every sentence intact. "
+      .repeat(4)
+      .trim();
+    let attempts = 0;
+    window.electronAPI.processLocalReasoning = async () => {
+      attempts++;
+      return { success: true, text: "A fragment." };
+    };
+    try {
+      assert.equal(await cleanup(text, "s1-mini-q4_k_m"), text);
+      assert.equal(attempts, 2);
+    } finally {
+      window.electronAPI.processLocalReasoning = original;
+    }
   });
 
   await t.test("a failed part fails the whole cleanup", async () => {
