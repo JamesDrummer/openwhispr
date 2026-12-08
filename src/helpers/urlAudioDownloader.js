@@ -6,6 +6,7 @@ const { isIP } = require("net");
 const childProcess = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const debugLogger = require("./debugLogger");
 const { getSafeTempDir, getPrivateTempDirs, verifyPrivateDir } = require("./safeTempDir");

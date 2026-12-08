@@ -1142,7 +1142,7 @@ export default function ControlPanel({
       copy: (text) => window.electronAPI.writeClipboard(text),
       report: (status) => window.electronAPI.reportLatestTranscriptionRetryStatus(status),
     });
-    return window.electronAPI.onRetryLatestTranscription(() => void run());
+    return window.electronAPI.onRetryLatestTranscription?.(() => void run());
   }, [retryTranscription]);
 
   const toggleShowDiscarded = useCallback(() => {
